@@ -145,7 +145,17 @@ namespace Resgrid.Audio.Relay.Console
 
 				await using (service)
 				{
-					await service.StartAsync(cancellationTokenSource.Token).ConfigureAwait(false);
+					using var updateStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationTokenSource.Token);
+					var updateCheck = ReportUpdatesAsync(hostOptions, updateStop.Token);
+					try
+					{
+						await service.StartAsync(cancellationTokenSource.Token).ConfigureAwait(false);
+					}
+					finally
+					{
+						await updateStop.CancelAsync().ConfigureAwait(false);
+						await updateCheck.ConfigureAwait(false);
+					}
 				}
 
 				if (service.State != RelayServiceState.Faulted)
@@ -159,6 +169,33 @@ namespace Resgrid.Audio.Relay.Console
 			{
 				Cli.CancelKeyPress -= cancelHandler;
 			}
+		}
+
+		private static async Task ReportUpdatesAsync(RelayHostOptions options, CancellationToken token)
+		{
+			using var timer = new PeriodicTimer(TimeSpan.FromDays(1));
+			try
+			{
+				do
+				{
+					var update = await Resgrid.Providers.ApiClient.V4.RelayReleaseCheck.CheckAsync(options.Resgrid, token).ConfigureAwait(false);
+					if (update != null)
+					{
+						var message = $"Relay {(update.Security ? "security update" : "update")} available: {update.Version}.";
+						if (update.Security)
+						{
+							Log.Warning("Relay security update available: {Version} ({Destination})", update.Version, update.Destination);
+							Cli.Error.WriteLine(message);
+						}
+						else
+						{
+							Log.Information("Relay update available: {Version} ({Destination})", update.Version, update.Destination);
+							Cli.WriteLine(message);
+						}
+					}
+				} while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) { }
 		}
 
 		/// <summary>
