@@ -261,6 +261,9 @@ namespace Resgrid.Providers.ApiClient.V4
 			IReadOnlyDictionary<string, string> headers = null)
 		{
 			var request = new HttpRequestMessage(method, url);
+			request.Headers.TryAddWithoutValidation("X-Resgrid-Client", "relay");
+			request.Headers.TryAddWithoutValidation("X-Resgrid-App-Version", RelayReleaseCheck.InstalledVersion);
+			request.Headers.UserAgent.TryParseAdd($"ResgridRelay/{RelayReleaseCheck.InstalledVersion}");
 
 			if (headers != null)
 			{

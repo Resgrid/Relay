@@ -2,6 +2,8 @@ using System;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Resgrid.Audio.Relay.Services;
@@ -23,6 +25,7 @@ namespace Resgrid.Audio.Relay.ViewModels
 		private readonly DesktopSettingsService _desktop;
 		private readonly NavigationService _navigation;
 		private bool _disposed;
+		private readonly CancellationTokenSource _updateCheck = new();
 
 		public DashboardViewModel(RelayController controller, RelayModeLauncher launcher, ConfigurationService configuration,
 			DesktopSettingsService desktop, NavigationService navigation)
@@ -38,6 +41,20 @@ namespace Resgrid.Audio.Relay.ViewModels
 
 			RebuildTiles();
 			UpdateSummary();
+			_ = LoadReleaseNoticeAsync(_updateCheck.Token);
+		}
+
+		[ObservableProperty]
+		[NotifyPropertyChangedFor(nameof(HasReleaseNotice))]
+		private string _releaseNotice = "";
+
+		public bool HasReleaseNotice => !string.IsNullOrWhiteSpace(ReleaseNotice);
+
+		private async Task LoadReleaseNoticeAsync(CancellationToken token)
+		{
+			var update = await RelayReleaseCheck.CheckAsync(_configuration.Current?.Resgrid, token);
+			if (!token.IsCancellationRequested && update != null)
+				ReleaseNotice = $"Relay {(update.Security ? "security update" : "update")} available: {update.Version}.";
 		}
 
 		[ObservableProperty]
@@ -167,6 +184,8 @@ namespace Resgrid.Audio.Relay.ViewModels
 			if (_disposed)
 				return;
 			_disposed = true;
+			_updateCheck.Cancel();
+			_updateCheck.Dispose();
 
 			_controller.RunningServices.CollectionChanged -= OnRunningServicesChanged;
 			_controller.OverallStateChanged -= OnOverallStateChanged;

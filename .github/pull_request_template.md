@@ -1,7 +1,7 @@
 ## Summary
 
 <!-- What changes and why, written for someone who runs a relay: this section, and nothing else in the description,
-becomes the release notes (the GitHub Release text and the Resgrid release-notes receipt). Link the issue: "Fixes #123". -->
+becomes the notes of the Resgrid release-notes receipt. Link the issue: "Fixes #123". -->
 
 ## Areas affected
 

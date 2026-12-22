@@ -1,9 +1,9 @@
-# Release pipeline for Resgrid Relay, modelled on the Omni app's release.yml. NEVER rename this file: its run number is
-# the patch number of every version (2.1.<run>), so a rename would restart the numbering.
+# Release pipeline for Resgrid Relay, modelled on the Omni app's release.yml.
 #
-#   push to master/main   → full release: every binary below, the Docker image (<version> + latest) and a GitHub Release
-#   push tag v*           → the same, versioned from the tag (v2.3.0 → 2.3.0)
-#   workflow_dispatch     → chosen targets; a pre-release (no Docker `latest`, not marked latest) unless "production"
+#   push to master/main   → candidate build (0.0.<run>): every binary below as private CI artifacts and a build receipt;
+#                           no Docker image and no GitHub Release
+#   workflow_dispatch     → release from master/main with a calendar version (YYYY.M.N) reserved in BackOffice: chosen
+#                           targets; a pre-release (no Docker `latest`, not marked latest) unless "production"
 #
 # Stage 0  plan          version, tag, pre-release flag, which targets run
 # Stage 1  test          build the solution and run every test on Windows; nothing is published if this fails
@@ -13,8 +13,9 @@
 #                          linux-x64, linux-arm64       smtp, record, dispatch (systemd unit and env example included)
 #                          osx-x64, osx-arm64           smtp, record, dispatch
 #          docker        the console as a container image on Docker Hub (linux/amd64; add linux/arm64 from the dispatch form)
-# Stage 3  release       GitHub Release: every archive, SHA256SUMS, docker-image.txt, the merged PR's Summary as notes;
-#                        then the private build receipt for Resgrid BackOffice release notes
+# Stage 3  release       GitHub Release: every archive, SHA256SUMS, docker-image.txt and a link to the Resgrid Changelog
+#                        (manual releases only); then the private build receipt for Resgrid BackOffice release notes,
+#                        with the merged PR's Summary as its notes
 #
 # Every archive carries the LiveKit native library for its platform (build/fetch-livekit-ffi.ps1) so the voice modes run,
 # plus README and LICENSE. No .NET runtime is needed on the target machine.
@@ -28,13 +29,16 @@ name: Release
 on:
   push:
     branches: [master, main]
-    tags: ['v*']
     paths-ignore:
       - '**.md'
       - 'docs/**'
       - '.claude/**'
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Reserved calendar version (YYYY.M.N)'
+        type: string
+        required: true
       targets:
         description: 'Targets: all, or comma-separated (desktop,console,docker)'
         type: string
@@ -53,7 +57,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: relay-release-builds
   cancel-in-progress: false
 
 defaults:
@@ -62,7 +66,6 @@ defaults:
 
 env:
   DOTNET_VERSION: '10.0.x'
-  VERSION_MAJOR_MINOR: '2.1'
   DOCKER_IMAGE: 'resgridllc/resgridrelay'
   DOTNET_NOLOGO: '1'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -82,6 +85,9 @@ jobs:
       docker: ${{ steps.plan.outputs.docker }}
       docker_platforms: ${{ steps.plan.outputs.docker_platforms }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Resolve version and targets
         id: plan
         shell: bash
@@ -90,23 +96,32 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           RUN: ${{ github.run_number }}
+          IN_VERSION: ${{ inputs.version }}
           IN_TARGETS: ${{ inputs.targets }}
           IN_PRODUCTION: ${{ inputs.production }}
           IN_PLATFORMS: ${{ inputs.docker_platforms }}
         run: |
           set -euo pipefail
-          if [ "$REF_TYPE" = tag ]; then
-            version="${REF_NAME#v}"; tag="$REF_NAME"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            case "$REF_NAME" in master|main) ;; *) echo "::error::Release from master or main."; exit 1 ;; esac
+            version="$IN_VERSION"
+            if ! [[ "$version" =~ ^20[0-9]{2}\.(1[0-2]|[1-9])\.[1-9][0-9]?$ ]]; then
+              echo "::error::Use a reserved calendar version."; exit 1
+            fi
+            tag="v$version"
+            newest="$(git tag --list 'v20*' --sort=-version:refname | head -n 1)"
+            if [ -n "$newest" ] && [ "$(printf '%s\n' "$newest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+              echo "::error::Version would precede $newest."; exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null && [ "$(git rev-list -n 1 "refs/tags/$tag")" != "$GITHUB_SHA" ]; then
+              echo "::error::$tag points to a different commit."; exit 1
+            fi
           else
-            version="${VERSION_MAJOR_MINOR}.${RUN}"; tag="$version"
-          fi
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::'$version' is not a semantic version (expected e.g. 2.1.7 or v2.2.0 as a tag)"; exit 1
+            version="0.0.$RUN"; tag="candidate-$RUN"
           fi
 
-          prerelease=false
-          if [ "$EVENT" = workflow_dispatch ] && [ "$IN_PRODUCTION" != true ]; then prerelease=true; fi
-          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          prerelease=true
+          if [ "$EVENT" = workflow_dispatch ] && [ "$IN_PRODUCTION" = true ]; then prerelease=false; fi
 
           targets="${IN_TARGETS:-all}"; targets="${targets// /}"
           has() { [ "$targets" = all ] || [[ ",$targets," == *",$1,"* ]]; }
@@ -249,7 +264,7 @@ jobs:
   docker:
     name: docker
     needs: [plan, test]
-    if: needs.plan.outputs.docker == 'true'
+    if: needs.plan.outputs.docker == 'true' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: BuildEnv
@@ -358,8 +373,8 @@ jobs:
           cat SHA256SUMS
 
       # Only the Summary section of the pull request merged as this commit (.github/pull_request_template.md), else its
-      # title, else the commit subject: the areas, testing and checklist sections are never published. The same text is
-      # the notes of the private build receipt below.
+      # title, else the commit subject: the areas, testing and checklist sections are never included. This text
+      # is the notes of the private build receipt below; the GitHub Release links to the changelog instead.
       - name: Release summary
         shell: bash
         env:
@@ -376,14 +391,13 @@ jobs:
           script: |
             const fs = require('fs');
             const version = process.env.VERSION;
-            const body = fs.readFileSync('release-summary.md', 'utf8').trim();
             const files = fs.readdirSync('dist').filter(f => f.startsWith('ResgridRelay-')).sort();
             const row = f => {
               const m = f.match(/^ResgridRelay-(Desktop|Console)-.+?-((?:win|linux|osx)-(?:x64|arm64))\./);
               return m ? `| ${m[1]} | \`${m[2]}\` | \`${f}\` |` : `| | | \`${f}\` |`;
             };
             const lines = [
-              body || 'No release notes provided.',
+              'Release notes are published in the [Resgrid Changelog](https://resgrid.com/changelog?product=relay).',
               '',
               '## Downloads',
               '',
@@ -400,6 +414,7 @@ jobs:
             fs.writeFileSync('release_notes.md', lines.join('\n'));
 
       - name: Create the GitHub Release
+        if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}

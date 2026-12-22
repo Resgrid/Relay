@@ -1,10 +1,10 @@
 <Project>
   <!--
     Product metadata for every assembly. The release workflow overrides Version (and with it AssemblyVersion,
-    FileVersion and InformationalVersion) with -p:Version=<major>.<minor>.<run>; local builds report 2.1.0.
+    FileVersion and InformationalVersion) with -p:Version=YYYY.M.N; local builds report 0.0.0.
   -->
   <PropertyGroup>
-    <Version Condition="'$(Version)' == ''">2.1.0</Version>
+    <Version Condition="'$(Version)' == ''">0.0.0</Version>
     <Company>Resgrid, LLC</Company>
     <Product>Resgrid Relay</Product>
     <Copyright>Copyright © Resgrid, LLC</Copyright>

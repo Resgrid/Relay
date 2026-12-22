@@ -18,7 +18,7 @@
 #
 # DHI requires a Docker Hardened Images subscription/login. Resolve and pin the
 # digests with ./resolve-dhi-digests.sh, which rewrites the two image ARGs below.
-ARG BUILD_VERSION=2.0.0
+ARG BUILD_VERSION=0.0.0
 ARG DOTNET_SDK_IMAGE=dhi.io/dotnet:10.0-sdk-debian13@sha256:27572eda11ffbda0ff63bcaf301b3314f8b993e32957d60b1396bde5bd24d4a6
 ARG DOTNET_RUNTIME_IMAGE=dhi.io/dotnet:10.0-debian13@sha256:baed1f48538246b0c1152bd6b8ca4f04971213286fa229abf6079f01170ccf83
 
