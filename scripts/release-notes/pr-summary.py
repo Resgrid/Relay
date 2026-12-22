@@ -31,6 +31,7 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 CONTAINER = re.compile(r"^ {0,3}(?:>|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))")
+LIST_ITEM = re.compile(r"^( *)([-+*]|\d{1,9}[.)])( +|$)")
 COMMENT_BLOCK = re.compile(r"^ {0,3}<!--")
 # The block tags pull requests use, or a tag alone on its line; inline HTML starts an ordinary paragraph.
 HTML_BLOCK = re.compile(r"^ {0,3}<(?:/?(?:details|summary|div|p|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6]|hr|center|pre)\b"
@@ -86,9 +87,12 @@ def leaves_comment_open(text):
 
 
 def read_blocks(lines):
-    """Yield (line, is_code) without closed HTML comments (the template's guidance), leaving fenced code blocks and code
-    spans alone. A comment that starts a line is a block of its own (CommonMark), so a fence inside it opens nothing."""
+    """Yield (line, is_code) without closed HTML comments (the template's guidance), leaving code blocks (fenced or
+    indented) and code spans alone. A comment that starts a line is a block of its own (CommonMark), so a fence inside it opens nothing."""
     lines, prose, fence, index = list(lines), [], None, 0
+    # Whether an indented line continues the text above it, and where the text of each open list item starts: a line four
+    # columns deeper than that is code, unless it continues a paragraph.
+    continues, items = False, []
 
     def flush():
         text = strip_text_comments("\n".join(prose)).split("\n") if prose else []
@@ -102,9 +106,18 @@ def read_blocks(lines):
         return (any("-->" in later for later in lines[index + 1:]) and leaves_comment_open("\n".join(prose))
                 and not any(closes_fence(FENCE.match(later), opener) for later in lines[index + 1:]))
 
+    def is_indented_code(text):
+        """Whether the line at index, with its tabs expanded, is indented code. Inside a comment begun mid-line it is not."""
+        return (not continues and len(text) - len(text.lstrip()) >= (items[-1] if items else 0) + 4
+                and not (any("-->" in later for later in lines[index:]) and leaves_comment_open("\n".join(prose))))
+
     while index < len(lines):
         line = lines[index]
         marker = FENCE.match(line)
+        expanded = line.expandtabs(4)
+        if not fence and expanded.strip() and not continues:
+            while items and len(expanded) - len(expanded.lstrip()) < items[-1]:
+                items.pop()
         if fence:
             yield line, True
             if closes_fence(marker, fence):
@@ -112,7 +125,10 @@ def read_blocks(lines):
         elif marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)) and not in_open_comment():
             # (Backticks after the opening ones make it a code span, not a fence.)
             yield from flush()
-            fence = marker.group(1)
+            fence, continues = marker.group(1), False
+            yield line, True
+        elif expanded.strip() and is_indented_code(expanded):
+            yield from flush()
             yield line, True
         elif COMMENT_BLOCK.match(line):
             yield from flush()
@@ -123,9 +139,17 @@ def read_blocks(lines):
                 end = lines[last].find("-->")
             # What follows the comment on its last line is text; an unclosed comment is text too.
             prose.append(line if end < 0 else lines[last][end + 3:].lstrip(" \t"))
+            continues = bool(prose[-1].strip())
             index = index if end < 0 else last
         else:
             prose.append(line)
+            continues = bool(line.strip()) and not (HEADING.match(line) or RULE.match(line))
+            item = None if RULE.match(line) else LIST_ITEM.match(expanded)
+            if item:
+                start, gap = item.end(2), len(item.group(3))
+                while items and len(item.group(1)) < items[-1]:
+                    items.pop()
+                items.append(start + (gap if 1 <= gap <= 4 else 1))
         index += 1
     yield from flush()
 
@@ -133,7 +157,7 @@ def read_blocks(lines):
 def join_lines(collected):
     """The text of (line, is_code) pairs as written, less the blank lines around it and the runs of them that removed
     comments leave in prose (code, fenced or indented, keeps its own)."""
-    out, blanks = [], []
+    out, blanks, ends_in_code = [], [], False
     for line, is_code in collected:
         if not is_code and not line.strip():
             blanks.append(line)
@@ -142,7 +166,8 @@ def join_lines(collected):
             out.extend(blanks if line.startswith(("    ", "\t")) else [""] * min(len(blanks), 1))
         blanks = []
         out.append(line)
-    return "\n".join(out).rstrip()
+        ends_in_code = is_code
+    return "\n".join(out).rstrip("\n" if ends_in_code else None)
 
 
 def extract_summary(body):
@@ -258,7 +283,7 @@ def main():
         else:
             fallback = commit_subject(args.commit)
 
-    text = (summary or fallback)[:MAX_LENGTH].rstrip()
+    text = (summary or fallback)[:MAX_LENGTH].rstrip("\n")
     with open(args.output, "w", encoding="utf-8", newline="\n") as output:
         output.write(text + "\n" if text else "")
     print(f"Release summary: {len(text)} characters")

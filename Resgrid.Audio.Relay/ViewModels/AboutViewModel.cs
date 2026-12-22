@@ -81,26 +81,19 @@ namespace Resgrid.Audio.Relay.ViewModels
 			// Null when the profile cannot be identified: the marker is then neither read nor written.
 			var scopeKey = RelayReleaseCheck.ReleaseScopeKey(options);
 			var lastSeen = _desktop?.GetLastSeenReleaseVersion(scopeKey);
-			var whatsNew = await RelayReleaseCheck.CheckWhatsNewAsync(options, lastSeen, cancellationToken);
-			var completed = whatsNew != null;
-			if (whatsNew != null)
+			var status = await RelayReleaseCheck.CheckReleasesAsync(options, lastSeen, cancellationToken);
+			_available = status.Update;
+			if (status.Releases != null)
 			{
-				_available = whatsNew.UpdateAvailable;
 				WhatsNewReleases.Clear();
-				foreach (var rel in whatsNew.Releases)
+				foreach (var rel in status.Releases)
 					WhatsNewReleases.Add(rel);
 				OnPropertyChanged(nameof(HasWhatsNew));
 				if (RelayReleaseCheck.IsCalendarVersion(RelayReleaseCheck.InstalledVersion))
 					_desktop?.SetLastSeenReleaseVersion(scopeKey, RelayReleaseCheck.InstalledVersion);
 			}
-			else
-			{
-				var result = await RelayReleaseCheck.CheckForUpdateAsync(options, cancellationToken);
-				completed = result.Completed;
-				_available = result.Update;
-			}
 
-			UpdateStatus = !completed ? "The update check is unavailable: this server gave no usable answer, or this is not a release build."
+			UpdateStatus = !status.Completed ? "The update check is unavailable: this server gave no usable answer, or this is not a release build."
 				: _available == null ? "No update reported by the server."
 				: $"{(_available.Security ? "Security update" : "Update")} available: {_available.Version}";
 		}

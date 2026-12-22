@@ -21,8 +21,33 @@ public sealed record RelayUpdateCheckResult(bool Completed, RelayUpdate Update)
 	public static readonly RelayUpdateCheckResult Unavailable = new RelayUpdateCheckResult(false, null);
 }
 
+/// <summary>The combined check: whether it got an answer, the update, and the releases to show (null: none were obtained).</summary>
+public sealed record RelayReleaseStatus(bool Completed, RelayUpdate Update, RelayWhatsNewRelease[] Releases);
+
 public static partial class RelayReleaseCheck
 {
+	/// <summary>The longest a check waits for the server.</summary>
+	private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(8);
+
+	/// <summary>
+	/// What's new, or only the update from a server that gives no usable answer to that; both within one deadline, so a
+	/// server that does not answer the first request is not waited for again.
+	/// </summary>
+	public static async Task<RelayReleaseStatus> CheckReleasesAsync(ResgridApiClientOptions options, string sinceVersion,
+		CancellationToken cancellationToken, HttpMessageHandler handler = null, string installedVersionOverride = null, TimeSpan? timeout = null)
+	{
+		using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+		deadline.CancelAfter(timeout ?? CheckTimeout);
+		var whatsNew = await CheckWhatsNewAsync(options, sinceVersion, deadline.Token, handler, installedVersionOverride).ConfigureAwait(false);
+		if (whatsNew != null)
+			return new RelayReleaseStatus(true, whatsNew.UpdateAvailable, whatsNew.Releases);
+		if (deadline.IsCancellationRequested)
+			return new RelayReleaseStatus(false, null, null);
+
+		var result = await CheckForUpdateAsync(options, deadline.Token, handler, installedVersionOverride).ConfigureAwait(false);
+		return new RelayReleaseStatus(result.Completed, result.Update, null);
+	}
+
 	public static string InstalledVersion =>
 		Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
 		?? "0.0.0";
@@ -46,7 +71,7 @@ public static partial class RelayReleaseCheck
 		if (options == null || !CalendarVersion().IsMatch(installed))
 			return RelayUpdateCheckResult.Unavailable;
 		using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-		deadline.CancelAfter(TimeSpan.FromSeconds(8));
+		deadline.CancelAfter(CheckTimeout);
 		try
 		{
 			using var client = new ResgridV4ApiClient(options, handler);
@@ -74,7 +99,7 @@ public static partial class RelayReleaseCheck
 		if (options == null || !CalendarVersion().IsMatch(installed))
 			return null;
 		using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-		deadline.CancelAfter(TimeSpan.FromSeconds(8));
+		deadline.CancelAfter(CheckTimeout);
 		try
 		{
 			using var client = new ResgridV4ApiClient(options, handler);
@@ -86,7 +111,10 @@ public static partial class RelayReleaseCheck
 			var result = await client.GetAsync<WhatsNewResponse>(route, deadline.Token).ConfigureAwait(false);
 			if (result?.Data == null)
 				return null;
-			var update = result.Data.UpdateAvailable is { } u && HasValidVersion(u.Version) ? u : null;
+			// An update without a usable version is not "no update": no usable answer, as in CheckForUpdateAsync.
+			var update = result.Data.UpdateAvailable;
+			if (update != null && !HasValidVersion(update.Version))
+				return null;
 			var releases = new List<RelayWhatsNewRelease>();
 			foreach (var r in result.Data.Releases ?? Array.Empty<RelayWhatsNewRelease>())
 			{

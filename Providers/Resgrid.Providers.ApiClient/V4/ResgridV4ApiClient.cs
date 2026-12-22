@@ -56,6 +56,9 @@ namespace Resgrid.Providers.ApiClient.V4
 		// When this client last obtained an access token from the token endpoint (MinValue: never, or loaded from the cache).
 		private DateTimeOffset _accessTokenIssuedAtUtc = DateTimeOffset.MinValue;
 
+		// The last sign-in started, which may still run after the request that needed it was cancelled (see EnsureAuthenticatedAsync).
+		private volatile Task _signIn = Task.CompletedTask;
+
 		// Until the first redemption of a client that must redeem (RequireTokenRedemption): it uses no state another client left.
 		private bool _redemptionRequired;
 
@@ -208,6 +211,16 @@ namespace Resgrid.Providers.ApiClient.V4
 
 		public void Dispose()
 		{
+			// A refresh token being redeemed is spent: the answer with its replacement must still be read and stored.
+			var signIn = _signIn;
+			if (signIn.IsCompleted)
+				DisposeCore();
+			else
+				signIn.ContinueWith(_ => DisposeCore(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+		}
+
+		private void DisposeCore()
+		{
 			_client?.Dispose();
 			if (_ownsAuthLock)
 				AuthLock?.Dispose();
@@ -321,6 +334,19 @@ namespace Resgrid.Providers.ApiClient.V4
 				return;
 
 			await AuthLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+			// A cancelled caller stops waiting at once, but a redemption it started finishes, holding the lock until the rotated
+			// token is stored: the other clients of the token cache then find it instead of the spent one.
+			var signIn = SignInAndReleaseLockAsync(cancellationToken);
+			_signIn = signIn;
+			_ = signIn.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+				TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+			await signIn.WaitAsync(cancellationToken).ConfigureAwait(false);
+		}
+
+		/// <summary>Obtains an access token; the caller has taken <see cref="AuthLock"/>, and this releases it when done.</summary>
+		private async Task SignInAndReleaseLockAsync(CancellationToken cancellationToken)
+		{
 			try
 			{
 				if (HasValidAccessToken())
@@ -405,8 +431,12 @@ namespace Resgrid.Providers.ApiClient.V4
 				if (!String.IsNullOrWhiteSpace(_options.Scope))
 					formData["scope"] = _options.Scope;
 
-				using var response = await _client.PostAsync(_openIdConfiguration.TokenEndpoint, new FormUrlEncodedContent(formData), cancellationToken).ConfigureAwait(false);
-				var payload = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+				// Redeeming a refresh token spends it, so once sent, the request is not cancelled with the caller; the HTTP client's
+				// own timeout still ends it.
+				cancellationToken.ThrowIfCancellationRequested();
+				var redemptionToken = redeemedRefreshToken == null ? cancellationToken : CancellationToken.None;
+				using var response = await _client.PostAsync(_openIdConfiguration.TokenEndpoint, new FormUrlEncodedContent(formData), redemptionToken).ConfigureAwait(false);
+				var payload = await response.Content.ReadAsStringAsync(redemptionToken).ConfigureAwait(false);
 				if (!response.IsSuccessStatusCode)
 				{
 					throw new ResgridAuthenticationException(

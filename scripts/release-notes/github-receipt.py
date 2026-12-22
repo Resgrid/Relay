@@ -8,14 +8,15 @@ from pathlib import Path
 
 
 def reusable(path, record):
-    """The bytes of an earlier attempt's receipt when it describes this same successful build, else None. The intake knows
-    a receipt by its content, so a retry must not send new notes, attempt or time for a build it may already hold."""
+    """The bytes of an earlier attempt's receipt when it records this same build as succeeded, else None. The intake knows
+    a receipt by its content, so a retry must not send new notes, attempt or time for a build it may already hold; nor does
+    a retry that fails undo the success, which would replace the only copy of the original."""
     if not path or not path.is_file():
         return None
     raw = path.read_bytes()
     previous = json.loads(raw)
-    same = ("schema", "project", "pipeline", "run", "job", "status", "product", "build", "ref", "commit", "artifacts")
-    if record["status"] != "succeeded" or any(previous.get(key) != record[key] for key in same):
+    same = ("schema", "project", "pipeline", "run", "job", "product", "build", "ref", "commit", "artifacts")
+    if previous.get("status") != "succeeded" or any(previous.get(key) != record[key] for key in same):
         return None
     return raw
 

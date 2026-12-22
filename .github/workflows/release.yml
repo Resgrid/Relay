@@ -23,7 +23,7 @@
 #
 # Secrets (on the BuildEnv environment): DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, RESGRID_RELEASE_PRODUCER_TOKEN. Variable:
 # RESGRID_RELEASE_NOTES_URL (the Author /api/v4/ReleaseNotes/Builds endpoint); left empty, the receipt is not sent. It is
-# always kept as a run artifact for 14 days, to replay with submit-build.py. Approval: branch protection on master/main
+# always kept as a run artifact for 30 days (as long as GitHub allows a re-run), to replay with submit-build.py. Approval: branch protection on master/main
 # (reviewed pull requests only) and, optionally, required reviewers on BuildEnv.
 name: Release
 
@@ -117,6 +117,17 @@ jobs:
               *) echo "::error::Could not check whether $what is already published (HTTP $code)."; exit 1 ;;
             esac
           }
+          # Checked whole: a misspelt target would otherwise be left out of a version that can't be published again.
+          targets="${IN_TARGETS:-all}"; targets="${targets// /}"
+          if ! [[ "$targets" =~ ^(all|(desktop|console|docker)(,(desktop|console|docker))*)$ ]]; then
+            echo "::error::Targets must be all, or a comma-separated list of desktop, console and docker."; exit 1
+          fi
+          has() { [ "$targets" = all ] || [[ ",$targets," == *",$1,"* ]]; }
+          desktop=false; console=false; docker=false
+          if has desktop; then desktop=true; fi
+          if has console; then console=true; fi
+          if has docker; then docker=true; fi
+
           if [ "$EVENT" = workflow_dispatch ]; then
             if [ "$REF_TYPE" != branch ]; then echo "::error::Release from the master or main branch, not a tag."; exit 1; fi
             case "$REF_NAME" in master|main) ;; *) echo "::error::Release from master or main."; exit 1 ;; esac
@@ -136,25 +147,17 @@ jobs:
             # BackOffice already holds.
             require_unpublished "GitHub release $tag" -H "Authorization: Bearer $GITHUB_TOKEN" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag"
-            require_unpublished "Docker image $DOCKER_IMAGE:$version" \
-              "https://hub.docker.com/v2/repositories/$DOCKER_IMAGE/tags/$version"
+            # Only for a Docker release: the others must not depend on Docker Hub answering.
+            if [ "$docker" = true ]; then
+              require_unpublished "Docker image $DOCKER_IMAGE:$version" \
+                "https://hub.docker.com/v2/repositories/$DOCKER_IMAGE/tags/$version"
+            fi
           else
             version="0.0.$RUN"; tag="candidate-$RUN"
           fi
 
           prerelease=true
           if [ "$EVENT" = workflow_dispatch ] && [ "$IN_PRODUCTION" = true ]; then prerelease=false; fi
-
-          # Checked whole: a misspelt target would otherwise be left out of a version that can't be published again.
-          targets="${IN_TARGETS:-all}"; targets="${targets// /}"
-          if ! [[ "$targets" =~ ^(all|(desktop|console|docker)(,(desktop|console|docker))*)$ ]]; then
-            echo "::error::Targets must be all, or a comma-separated list of desktop, console and docker."; exit 1
-          fi
-          has() { [ "$targets" = all ] || [[ ",$targets," == *",$1,"* ]]; }
-          desktop=false; console=false; docker=false
-          has desktop && desktop=true
-          has console && console=true
-          has docker && docker=true
 
           {
             echo "version=$version"
@@ -300,6 +303,8 @@ jobs:
     outputs:
       # The pushed manifest digest: the build receipt records it so BackOffice can pin the image.
       digest: ${{ steps.image.outputs.digest }}
+      # Whether `latest` is this image: not for a pre-release, nor for a re-run once a newer version is out.
+      latest: ${{ steps.tags.outputs.latest }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -331,6 +336,7 @@ jobs:
             type=sha,prefix=sha-
           labels: |
             com.resgrid.relay.run=${{ github.run_id }}
+            com.resgrid.relay.version=${{ needs.plan.outputs.version }}
 
       # A re-run after a failure past the push keeps the image this run already published: a rebuild would give the same
       # version another digest. An image of another run is never touched.
@@ -368,12 +374,41 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # A late re-run of an older release must not take `latest` (or the tag of a shared commit) back from a newer version.
+      # Images without the version label are older than any that has it.
+      - name: Choose the tags
+        id: tags
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          latest=false; keep=()
+          while IFS= read -r tag; do
+            if [ -z "$tag" ]; then continue; fi
+            if [ "$tag" != "$DOCKER_IMAGE:$VERSION" ]; then
+              if ! docker buildx imagetools inspect "$tag" --format '{{json .Image}}' > current.json 2> inspect.err; then
+                if ! grep -qi 'not found' inspect.err; then
+                  cat inspect.err; echo "::error::Could not check which version $tag is."; exit 1
+                fi
+                : > current.json
+              fi
+              current="$(grep -Eo '"com\.resgrid\.relay\.version": *"[0-9.]+"' current.json | grep -Eo '[0-9][0-9.]+' | sort -V | tail -n 1 || true)"
+              if [ -n "$current" ] && [ "$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+                echo "::warning::$tag stays on the newer version $current."; continue
+              fi
+            fi
+            if [ "$tag" = "$DOCKER_IMAGE:latest" ]; then latest=true; fi
+            keep+=("$tag")
+          done <<< "$TAGS"
+          { echo "latest=$latest"; echo "tags<<END_OF_TAGS"; printf '%s\n' "${keep[@]}"; echo "END_OF_TAGS"; } >> "$GITHUB_OUTPUT"
+
       - name: Record the image
         id: image
         shell: bash
         env:
           DIGEST: ${{ steps.existing.outputs.digest || steps.push.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAGS: ${{ steps.tags.outputs.tags }}
           PLATFORMS: ${{ needs.plan.outputs.docker_platforms }}
         run: |
           set -euo pipefail
@@ -392,7 +427,7 @@ jobs:
         shell: bash
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
           while IFS= read -r tag; do
@@ -409,7 +444,8 @@ jobs:
       ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
       && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Room for the SBOM scans (15 minutes at most) and the intake submission (submit-build.py stops retrying after 15).
+    timeout-minutes: 45
     environment: BuildEnv
     permissions:
       contents: write
@@ -457,7 +493,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           DOCKER_ENABLED: ${{ needs.plan.outputs.docker }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          DOCKER_LATEST: ${{ needs.docker.outputs.latest }}
         with:
           script: |
             const fs = require('fs');
@@ -480,9 +516,32 @@ jobs:
             ];
             if (process.env.DOCKER_ENABLED === 'true') {
               lines.push('', '## Docker image', '', `- \`${{ env.DOCKER_IMAGE }}:${version}\``);
-              if (process.env.PRERELEASE !== 'true') lines.push(`- \`${{ env.DOCKER_IMAGE }}:latest\``);
+              if (process.env.DOCKER_LATEST === 'true') lines.push(`- \`${{ env.DOCKER_IMAGE }}:latest\``);
             }
             fs.writeFileSync('release_notes.md', lines.join('\n'));
+
+      # As with the Docker tag: a late re-run of an older release must not be marked latest over a newer one.
+      - name: Check for a newer release
+        id: newer
+        if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.prerelease != 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          code="$(curl -sS -o latest-release.json -w '%{http_code}' --max-time 30 --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest")" || code="${code:-000}"
+          case "$code" in
+            200) current="$(jq -er .tag_name latest-release.json)" ;;
+            404) current="$TAG" ;;
+            *) echo "::error::Could not read the latest release (HTTP $code)."; exit 1 ;;
+          esac
+          if [ "$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n 1)" = "$TAG" ]; then
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::$current stays the latest release."
+          fi
 
       - name: Create the GitHub Release
         if: github.event_name == 'workflow_dispatch'
@@ -498,7 +557,7 @@ jobs:
             dist/docker-image.txt
           draft: false
           prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.plan.outputs.prerelease != 'true' }}
+          make_latest: ${{ steps.newer.outputs.make_latest == 'true' }}
           fail_on_unmatched_files: false
 
       # A re-run must replay the receipt BackOffice may already hold, not a new one. (By pattern: finding none is no error,
@@ -559,6 +618,7 @@ jobs:
       - name: Generate SBOMs
         if: always() && steps.receipt.outcome == 'success' && steps.syft.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         env:
           SYFT: ${{ steps.syft.outputs.cmd }}
@@ -593,7 +653,7 @@ jobs:
           fi
           cat sboms/args.txt
 
-      # Before the submission, whose retries can use up the job's time limit: the files to replay must exist by then.
+      # Before the submission, which can fail or be cancelled: the files to replay must exist by then.
       - name: Retain receipt for replay
         if: always() && steps.receipt.outcome == 'success' && steps.receipt.outputs.reused != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -603,7 +663,7 @@ jobs:
             release-build.json
             sboms/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 30
           overwrite: true
 
       - name: Submit private CI receipt

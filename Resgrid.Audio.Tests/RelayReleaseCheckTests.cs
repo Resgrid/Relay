@@ -144,14 +144,97 @@ namespace Resgrid.Audio.Tests
 			mixedReleases.UpdateAvailable.Version.Should().Be("2026.12.5");
 			mixedReleases.Releases.Should().ContainSingle(r => r.Version == "2026.12.4");
 
-			var nullUpdate = await WhatsNewAsync("""
-				{ "Data": { "UpdateAvailable": { "Version": null }, "Releases": [{ "Version": "2026.12.4" }] } }
+			var noUpdate = await WhatsNewAsync("""
+				{ "Data": { "UpdateAvailable": null, "Releases": [{ "Version": "2026.12.4" }] } }
 				""");
-			nullUpdate.UpdateAvailable.Should().BeNull();
-			nullUpdate.Releases.Should().ContainSingle();
+			noUpdate.UpdateAvailable.Should().BeNull();
+			noUpdate.Releases.Should().ContainSingle();
 
 			static Task<RelayWhatsNewPayload> WhatsNewAsync(string body) => RelayReleaseCheck.CheckWhatsNewAsync(SystemKeyOptions(), null,
 				CancellationToken.None, new RecordingHandler(_ => Json(HttpStatusCode.OK, body)), "2026.12.2");
+		}
+
+		[Test]
+		public async Task AnUpdateWithAnUnusableVersionIsNotReportedAsNoUpdate()
+		{
+			const string update = """{ "Version": "2026.12.01", "Security": true }""";
+			var handler = new RecordingHandler(req => Json(HttpStatusCode.OK, req.RequestUri.AbsolutePath.EndsWith("GetRelayWhatsNew", StringComparison.Ordinal)
+				? $$"""{ "Data": { "UpdateAvailable": {{update}}, "Releases": [{ "Version": "2026.12.4" }] } }"""
+				: $$"""{ "Data": {{update}} }"""));
+
+			var status = await RelayReleaseCheck.CheckReleasesAsync(SystemKeyOptions(), null, CancellationToken.None, handler, "2026.12.2");
+
+			// No releases either: the caller must not mark them as seen.
+			status.Should().Be(new RelayReleaseStatus(false, null, null));
+			handler.Requests.Should().HaveCount(2);
+		}
+
+		[Test]
+		public async Task AnOlderServerIsAskedForTheUpdateAlone()
+		{
+			var handler = new RecordingHandler(req => req.RequestUri.AbsolutePath.EndsWith("GetRelayWhatsNew", StringComparison.Ordinal)
+				? Json(HttpStatusCode.NotFound, "{}")
+				: Json(HttpStatusCode.OK, """{ "Data": { "Version": "2026.12.5" } }"""));
+
+			var status = await RelayReleaseCheck.CheckReleasesAsync(SystemKeyOptions(), null, CancellationToken.None, handler, "2026.12.2");
+
+			status.Completed.Should().BeTrue();
+			status.Update.Version.Should().Be("2026.12.5");
+			status.Releases.Should().BeNull();
+		}
+
+		[Test]
+		public async Task AServerThatDoesNotAnswerIsNotWaitedForTwice()
+		{
+			using var handler = new GatedHandler(_ => true, _ => Json(HttpStatusCode.OK, "{}"));
+
+			var status = await RelayReleaseCheck.CheckReleasesAsync(SystemKeyOptions(), null, CancellationToken.None, handler, "2026.12.2",
+				TimeSpan.FromMilliseconds(100));
+
+			status.Completed.Should().BeFalse();
+			handler.Requests.Should().Be(1);
+		}
+
+		[Test]
+		public async Task ACheckCancelledDuringARefreshLeavesTheRotatedTokenToTheRelay()
+		{
+			var folder = Path.Combine(Path.GetTempPath(), "relay-release-check-" + Guid.NewGuid().ToString("N"));
+			Directory.CreateDirectory(folder);
+			try
+			{
+				var options = RefreshTokenOptions("refresh-1");
+				options.TokenCachePath = Path.Combine(folder, "token.json");
+				var redeemed = 0;
+				using var handler = new GatedHandler(req => req.RequestUri.AbsolutePath == "/connect/token", req =>
+				{
+					if (req.RequestUri.AbsolutePath.EndsWith("openid-configuration", StringComparison.Ordinal))
+						return Json(HttpStatusCode.OK, """{ "token_endpoint": "https://api.resgrid.test/connect/token" }""");
+					if (req.RequestUri.AbsolutePath != "/connect/token")
+						return Json(HttpStatusCode.OK, """{ "Data": null }""");
+					// The server rotates: each refresh token is good once.
+					return Interlocked.Increment(ref redeemed) == 1
+						? Json(HttpStatusCode.OK, """{ "access_token": "access", "refresh_token": "refresh-2", "expires_in": 3600 }""")
+						: Json(HttpStatusCode.BadRequest, """{ "error": "invalid_grant" }""");
+				});
+				using var relay = new ResgridV4ApiClient(options, handler);
+				using var cancellation = new CancellationTokenSource();
+
+				var check = RelayReleaseCheck.CheckForUpdateAsync(options, cancellation.Token, handler, "2026.12.2");
+				await handler.Reached.WaitAsync(TimeSpan.FromSeconds(10));
+				await cancellation.CancelAsync();
+				(await check.WaitAsync(TimeSpan.FromSeconds(10))).Completed.Should().BeFalse();
+
+				// The replacement token arrives only now, after the check has given up and disposed its client.
+				var healthy = relay.IsHealthyAsync();
+				handler.Open();
+				(await healthy.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
+				redeemed.Should().Be(1);
+				File.ReadAllText(options.TokenCachePath).Should().Contain("refresh-2");
+			}
+			finally
+			{
+				Directory.Delete(folder, recursive: true);
+			}
 		}
 
 		[Test]
@@ -216,6 +299,30 @@ namespace Resgrid.Audio.Tests
 			RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions("refresh-2")).Should().NotBe(first);
 			RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions(null)).Should().BeNull();
 			RelayReleaseCheck.ReleaseScopeKey(null).Should().BeNull();
+		}
+
+		/// <summary>Acts on every request at once, but holds the answers to the matching ones, unless cancelled, until <see cref="Open"/>.</summary>
+		private sealed class GatedHandler(Func<HttpRequestMessage, bool> isHeld, Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+		{
+			private readonly TaskCompletionSource _reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			private readonly TaskCompletionSource _gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			private int _requests;
+
+			public Task Reached => _reached.Task;
+			public int Requests => _requests;
+			public void Open() => _gate.TrySetResult();
+
+			protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+			{
+				Interlocked.Increment(ref _requests);
+				var response = responder(request);
+				if (isHeld(request))
+				{
+					_reached.TrySetResult();
+					await _gate.Task.WaitAsync(cancellationToken);
+				}
+				return response;
+			}
 		}
 
 		private static ResgridApiClientOptions SystemKeyOptions() => new ResgridApiClientOptions

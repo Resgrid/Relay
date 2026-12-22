@@ -36,10 +36,14 @@ class PreviousReceiptTests(unittest.TestCase):
         first = self.receipt("first", 1, "Fixes caf\u00e9.")
         self.assertEqual(self.receipt("second", 2, "Edited since.", previous="first"), first)
 
+    def test_a_failed_retry_does_not_replace_the_receipt_of_the_success(self):
+        first = self.receipt("first", 1, "Notes.")
+        self.assertEqual(self.receipt("second", 2, "Notes.", previous="first", status="failed"), first)
+
     def test_a_failed_attempt_or_other_artifacts_get_a_new_receipt(self):
         self.receipt("failed", 1, "Notes.", status="failed")
         self.receipt("first", 1, "Notes.")
-        for case in (dict(previous="failed"), dict(previous="first", digest="sha256:2"), dict(previous="first", status="failed")):
+        for case in (dict(previous="failed"), dict(previous="first", digest="sha256:2")):
             with self.subTest(case):
                 self.assertEqual(json.loads(self.receipt("second", 2, "Notes.", **case))["attempt"], 2)
 

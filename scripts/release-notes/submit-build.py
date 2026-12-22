@@ -17,6 +17,11 @@ import urllib.request
 
 MAX_RECEIPT = 1_048_576
 MAX_SBOM = 50 * 1024 * 1024
+# Seconds for the whole submission and, of those, for the receipt; the SBOMs share what is left. The release job's timeout
+# leaves room for it, so that slow retries end in a report of what to replay, not in a cancelled job.
+TOTAL_BUDGET = 900
+RECEIPT_BUDGET = 360
+REQUEST_TIMEOUT = 60
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -55,11 +60,25 @@ def sbom_request(endpoint, token, build_id, subject, raw):
     }, method="POST")
 
 
-def send(opener, request):
+def is_receipt_result(result):
+    return isinstance(result, dict) and isinstance(result.get("buildId"), str) and bool(result["buildId"].strip())
+
+
+def is_sbom_result(result):
+    return isinstance(result, dict) and isinstance(result.get("sha256"), str) and bool(result["sha256"].strip())
+
+
+def send(opener, request, is_usable, budget):
+    """Posts the request and returns the answer is_usable accepts; no attempt starts once budget seconds have passed."""
+    deadline = time.monotonic() + budget
     for attempt in range(5):
         try:
-            with opener.open(request, timeout=60) as response:
-                return json.load(response)
+            with opener.open(request, timeout=max(1, min(REQUEST_TIMEOUT, deadline - time.monotonic()))) as response:
+                result = json.load(response)
+            if is_usable(result):
+                return result
+            # Valid JSON of another shape is no confirmation, just like incomplete JSON.
+            delay = 2 ** attempt
         except urllib.error.HTTPError as error:
             if not (error.code == 429 or 500 <= error.code <= 599):
                 raise Rejected(error.code) from None
@@ -69,8 +88,9 @@ def send(opener, request):
             # URLError, timeouts and resets are OSErrors; an answer cut off mid-read is an HTTPException (IncompleteRead) or
             # incomplete JSON or UTF-8. The intake may have recorded the request by then, and answers the exact repeat the same way.
             delay = 2 ** attempt
-        if attempt < 4:
-            time.sleep(delay)
+        if attempt == 4 or time.monotonic() + delay >= deadline:
+            break
+        time.sleep(delay)
     raise Unavailable()
 
 
@@ -99,8 +119,9 @@ def main():
     request = urllib.request.Request(endpoint, data=body, headers={
         "Content-Type": "application/json", "X-Resgrid-Release-Producer": token,
     }, method="POST")
+    deadline = time.monotonic() + TOTAL_BUDGET
     try:
-        build_id = send(opener, request)["buildId"]
+        build_id = send(opener, request, is_receipt_result, RECEIPT_BUDGET)["buildId"]
     except Rejected as error:
         parser.exit(1, f"Build intake rejected the receipt ({error}).\n")
     except Unavailable:
@@ -109,7 +130,7 @@ def main():
 
     # Read only now, one at a time: a file that can't be sent costs its own attachment, not the receipt or the others.
     failed = 0
-    for subject, path in args.sbom:
+    for index, (subject, path) in enumerate(args.sbom):
         label = subject or "whole build"
         try:
             with open(path, "rb") as source:
@@ -123,7 +144,8 @@ def main():
             print(f"The SBOM for {label} exceeds {MAX_SBOM // (1024 * 1024)} MiB.")
             continue
         try:
-            result = send(opener, sbom_request(endpoint, token, build_id, subject, raw))
+            share = (deadline - time.monotonic()) / (len(args.sbom) - index)
+            result = send(opener, sbom_request(endpoint, token, build_id, subject, raw), is_sbom_result, share)
             print(f"SBOM for {label}: {result.get('format')} {result.get('specVersion')}, "
                   f"{result.get('components')} components, sha256 {result.get('sha256')}")
         except Rejected as error:

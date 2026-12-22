@@ -87,6 +87,20 @@ class ExtractSummaryTests(unittest.TestCase):
         body = "Intro\n=====\nSkipped.\n\nSummary\n---\nPublic note.\n\n### Detail\nMore.\n\nTesting\n---\nInternal."
         self.assertEqual(pr_summary.extract_summary(body), "Public note.\n\n### Detail\nMore.")
 
+    def test_comments_in_indented_code_are_kept(self):
+        for block in ("Example:\n\n    <section>\n    <!-- keep me -->\n    </section>\n\nDone.", "\t<!-- keep me -->",
+                      "- item\n\n      <!-- keep me -->", "Example:\n\n    code  "):
+            with self.subTest(block):
+                self.assertEqual(pr_summary.extract_summary(f"## Summary\n{block}\n\n## Testing\nInternal."), block)
+
+    def test_comments_in_indented_text_that_is_not_code_are_dropped(self):
+        for block, expected in (("Note.\n    <!-- guidance -->\nMore.", "Note.\n\nMore."),
+                                ("- item\n\n    <!-- guidance -->more", "- item\n\n    more"),
+                                ("- a\n  - b\n\n      <!-- guidance -->more", "- a\n  - b\n\n      more"),
+                                ("Note. <!-- For example:\n\n    sample\n-->", "Note.")):
+            with self.subTest(block):
+                self.assertEqual(pr_summary.extract_summary(f"## Summary\n{block}\n\n## Testing\nInternal."), expected)
+
     def test_a_lower_level_setext_heading_stays_in_the_summary(self):
         body = "# Summary\nPublic note.\n\nDetail\n---\nMore.\n\nTesting\n===\nInternal."
         self.assertEqual(pr_summary.extract_summary(body), "Public note.\n\nDetail\n---\nMore.")
