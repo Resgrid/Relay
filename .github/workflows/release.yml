@@ -13,13 +13,16 @@
 #                          linux-x64, linux-arm64       smtp, record, dispatch (systemd unit and env example included)
 #                          osx-x64, osx-arm64           smtp, record, dispatch
 #          docker        the console as a container image on Docker Hub (linux/amd64; add linux/arm64 from the dispatch form)
-# Stage 3  release       GitHub Release: every archive, SHA256SUMS, docker-image.txt, notes from the merged PR
+# Stage 3  release       GitHub Release: every archive, SHA256SUMS, docker-image.txt, the merged PR's Summary as notes;
+#                        then the private build receipt for Resgrid BackOffice release notes
 #
 # Every archive carries the LiveKit native library for its platform (build/fetch-livekit-ffi.ps1) so the voice modes run,
 # plus README and LICENSE. No .NET runtime is needed on the target machine.
 #
-# Secrets (on the BuildEnv environment): DOCKERHUB_USERNAME, DOCKERHUB_TOKEN. Approval: branch protection on master/main
-# (reviewed pull requests only) and, optionally, required reviewers on BuildEnv.
+# Secrets (on the BuildEnv environment): DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, RESGRID_RELEASE_PRODUCER_TOKEN. Variable:
+# RESGRID_RELEASE_NOTES_URL (the Author /api/v4/ReleaseNotes/Builds endpoint); left empty, the receipt is kept as a run
+# artifact for 14 days instead of being sent. Approval: branch protection on master/main (reviewed pull requests only)
+# and, optionally, required reviewers on BuildEnv.
 name: Release
 
 on:
@@ -250,6 +253,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: BuildEnv
+    outputs:
+      # The pushed manifest digest: the build receipt records it so BackOffice can pin the image.
+      digest: ${{ steps.push.outputs.digest }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -281,6 +287,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build and push
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -322,6 +329,9 @@ jobs:
       contents: write
       pull-requests: read
     steps:
+      # The receipt scripts (scripts/release-notes); checked out first, as checkout empties the workspace.
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: relay-*
@@ -329,6 +339,7 @@ jobs:
           merge-multiple: true
 
       - name: Checksums
+        id: checksums
         shell: bash
         working-directory: dist
         run: |
@@ -346,6 +357,15 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
+      # Only the Summary section of the pull request merged as this commit (.github/pull_request_template.md), else its
+      # title, else the commit subject: the areas, testing and checklist sections are never published. The same text is
+      # the notes of the private build receipt below.
+      - name: Release summary
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-notes/pr-summary.py --output release-summary.md
+
       - name: Release notes
         uses: actions/github-script@v7
         env:
@@ -356,14 +376,7 @@ jobs:
           script: |
             const fs = require('fs');
             const version = process.env.VERSION;
-            // The push of a merge commit carries no PR payload: find the PR from the commit and use its description.
-            let body = '';
-            try {
-              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
-                owner: context.repo.owner, repo: context.repo.repo, commit_sha: context.sha });
-              const pr = prs.find(p => p.merged_at) || prs[0];
-              if (pr) body = (pr.body || '').replace(/#{1,6}\s*Summary by CodeRabbit[\s\S]*/i, '').trim();
-            } catch (e) { core.warning(`Could not read the pull request: ${e.message}`); }
+            const body = fs.readFileSync('release-summary.md', 'utf8').trim();
             const files = fs.readdirSync('dist').filter(f => f.startsWith('ResgridRelay-')).sort();
             const row = f => {
               const m = f.match(/^ResgridRelay-(Desktop|Console)-.+?-((?:win|linux|osx)-(?:x64|arm64))\./);
@@ -401,3 +414,103 @@ jobs:
           prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.plan.outputs.prerelease != 'true' }}
           fail_on_unmatched_files: false
+
+      # Private build receipt for Resgrid BackOffice (the same intake as the Core and Omni workflows). Its notes are the
+      # release summary above (made here if that step did not run). Its artifacts are every archive with its file digest, and the Docker image as "relay" with the
+      # pushed digest, which BackOffice needs to confirm a shipment and to nominate an appliance build. A run that fails
+      # after the files were assembled still records a failed receipt.
+      - name: Save private CI receipt
+        id: receipt
+        if: always() && steps.checksums.outcome == 'success'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          JOB_STATUS: ${{ job.status }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+          DOCKER_DIGEST: ${{ needs.docker.outputs.digest }}
+        run: |
+          set -euo pipefail
+          case "$JOB_STATUS" in
+            success) receipt_status=succeeded ;;
+            cancelled) receipt_status=cancelled ;;
+            *) receipt_status=failed ;;
+          esac
+          docker_args=()
+          if [ "$DOCKER_RESULT" = success ]; then docker_args=(--docker-image "$DOCKER_IMAGE" --docker-digest "$DOCKER_DIGEST"); fi
+          [ -f release-summary.md ] || python3 scripts/release-notes/pr-summary.py --output release-summary.md
+          python3 scripts/release-notes/relay-artifacts.py --dist dist --version "$VERSION" "${docker_args[@]}" \
+            --output release-artifacts.json
+          python3 scripts/release-notes/github-receipt.py --product relay --build "$VERSION" --job release \
+            --status "$receipt_status" --notes release-summary.md --artifacts release-artifacts.json --output release-build.json
+
+      # SBOMs published with the release that ships this build: one per archive (Syft over its extracted files) and one
+      # for the Docker image (by its pushed digest), each attached to the receipt artifact of the same name. A failed
+      # scan leaves that artifact without one; BackOffice warns about it at Go Live and does not block.
+      - name: Install Syft
+        id: syft
+        if: always() && steps.receipt.outcome == 'success'
+        continue-on-error: true
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOMs
+        if: always() && steps.receipt.outcome == 'success' && steps.syft.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+          DOCKER_DIGEST: ${{ needs.docker.outputs.digest }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p sboms
+          : > sboms/args.txt
+          for archive in dist/ResgridRelay-*.zip dist/ResgridRelay-*.tar.gz; do
+            name=$(basename "$archive")
+            work=$(mktemp -d)
+            case "$name" in
+              *.zip) unzip -q "$archive" -d "$work" ;;
+              *) tar -xzf "$archive" -C "$work" ;;
+            esac
+            if "$SYFT" scan "dir:$work" --quiet --source-name "$name" --source-version "$VERSION" -o "cyclonedx-json=sboms/$name.cdx.json"; then
+              printf '%s=%s\n' "$name" "sboms/$name.cdx.json" >> sboms/args.txt
+            else
+              echo "::warning title=SBOM::No SBOM for $name"
+            fi
+            rm -rf "$work"
+          done
+          if [ "$DOCKER_RESULT" = success ] && [ -n "$DOCKER_DIGEST" ]; then
+            if "$SYFT" scan "registry:${DOCKER_IMAGE}@${DOCKER_DIGEST}" --quiet -o cyclonedx-json=sboms/relay.cdx.json; then
+              echo "relay=sboms/relay.cdx.json" >> sboms/args.txt
+            else
+              echo "::warning title=SBOM::No SBOM for the Docker image"
+            fi
+          fi
+          cat sboms/args.txt
+
+      - name: Submit private CI receipt
+        if: always() && steps.receipt.outcome == 'success' && vars.RESGRID_RELEASE_NOTES_URL != ''
+        shell: bash
+        env:
+          RESGRID_RELEASE_NOTES_URL: ${{ vars.RESGRID_RELEASE_NOTES_URL }}
+          RESGRID_RELEASE_PRODUCER_TOKEN: ${{ secrets.RESGRID_RELEASE_PRODUCER_TOKEN }}
+        run: |
+          set -euo pipefail
+          sbom=()
+          if [ -f sboms/args.txt ]; then
+            while IFS= read -r line; do if [ -n "$line" ]; then sbom+=(--sbom "$line"); fi; done < sboms/args.txt
+          fi
+          python3 scripts/release-notes/submit-build.py release-build.json "${sbom[@]}"
+
+      - name: Retain receipt for replay
+        if: always() && steps.receipt.outcome == 'success' && (failure() || vars.RESGRID_RELEASE_NOTES_URL == '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-receipt
+          path: |
+            release-build.json
+            sboms/
+          if-no-files-found: ignore
+          retention-days: 14

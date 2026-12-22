@@ -64,6 +64,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The release-receipt scripts run only in release.yml, so their tests run here on every pull request. Standard
+      # library only: the runner's python3 is enough.
+      - name: Test release-notes scripts
+        run: python3 -m unittest discover -s scripts/release-notes/tests -v
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
