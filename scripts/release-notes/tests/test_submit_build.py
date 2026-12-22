@@ -1,10 +1,13 @@
 """Tests for submit-build.py: SBOM arguments and requests, and the retries of an intake request."""
 import argparse
+import contextlib
 import gzip
 import http.client
 import importlib.util
 import io
 import pathlib
+import sys
+import tempfile
 import unittest
 import urllib.parse
 from unittest import mock
@@ -79,7 +82,7 @@ class SendTests(unittest.TestCase):
                 return error, sent
 
     def test_a_response_cut_off_after_the_post_is_retried_with_the_same_body(self):
-        for first in (TruncatedResponse(), io.BytesIO(b'{"buildId":'), ConnectionResetError()):
+        for first in (TruncatedResponse(), io.BytesIO(b'{"buildId":'), io.BytesIO(b'{"buildId": "\xc3'), ConnectionResetError()):
             with self.subTest(type(first).__name__):
                 result, sent = self.send(first, io.BytesIO(b'{"buildId": "abc"}'))
                 self.assertEqual(result, {"buildId": "abc"})
@@ -90,6 +93,32 @@ class SendTests(unittest.TestCase):
         result, sent = self.send(*(TruncatedResponse() for _ in range(5)))
         self.assertIsInstance(result, submit_build.Unavailable)
         self.assertEqual(len(sent), 5)
+
+
+class MainTests(unittest.TestCase):
+    def test_an_sbom_that_cannot_be_sent_costs_only_its_own_attachment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            for name, content in (("receipt", b'{"schema": 1}'), ("large", b"x" * 65), ("valid", b"{}")):
+                (folder / name).write_bytes(content)
+            argv = ["submit-build.py", str(folder / "receipt")]
+            for name in ("large", "missing", "valid"):
+                argv += ["--sbom", f"{name}={folder / name}"]
+            sent = []
+
+            def send(_, request):
+                sent.append(request.full_url)
+                return {"buildId": "abc"}
+
+            environment = {"RESGRID_RELEASE_NOTES_URL": "https://api.example.test/Builds", "RESGRID_RELEASE_PRODUCER_TOKEN": "t" * 40}
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(submit_build.os.environ, environment), \
+                    mock.patch.object(submit_build, "MAX_SBOM", 64), mock.patch.object(submit_build, "send", send), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as stopped:
+                    submit_build.main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn("2 SBOM(s) were not attached", errors.getvalue())
+        self.assertEqual(sent, ["https://api.example.test/Builds", "https://api.example.test/Builds/abc/Sboms?subject=valid"])
 
 
 if __name__ == "__main__":

@@ -167,6 +167,17 @@ namespace Resgrid.Audio.Tests
 		}
 
 		[Test]
+		public async Task AMalformedServerUrlOnlyFailsTheCheck()
+		{
+			var options = SystemKeyOptions();
+			options.BaseUrl = "https://[invalid";
+
+			(await RelayReleaseCheck.CheckForUpdateAsync(options, CancellationToken.None, null, "2026.12.2")).Completed.Should().BeFalse();
+			(await RelayReleaseCheck.CheckWhatsNewAsync(options, null, CancellationToken.None, null, "2026.12.2")).Should().BeNull();
+			RelayReleaseCheck.ReleaseScopeKey(options).Should().BeNull();
+		}
+
+		[Test]
 		public async Task AnUnwritableTokenCacheOnlyFailsTheCheck()
 		{
 			var folder = Path.Combine(Path.GetTempPath(), "relay-release-check-" + Guid.NewGuid().ToString("N"));

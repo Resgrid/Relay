@@ -65,9 +65,9 @@ def send(opener, request):
                 raise Rejected(error.code) from None
             raw_delay = error.headers.get("Retry-After", "")
             delay = min(int(raw_delay), 60) if raw_delay.isdigit() else 2 ** attempt
-        except (OSError, http.client.HTTPException, json.JSONDecodeError):
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
             # URLError, timeouts and resets are OSErrors; an answer cut off mid-read is an HTTPException (IncompleteRead) or
-            # incomplete JSON. The intake may have recorded the request by then, and answers the exact repeat the same way.
+            # incomplete JSON or UTF-8. The intake may have recorded the request by then, and answers the exact repeat the same way.
             delay = 2 ** attempt
         if attempt < 4:
             time.sleep(delay)
@@ -94,13 +94,6 @@ def main():
     receipt = json.loads(body)
     if receipt.get("schema") != 1:
         parser.error("Receipt must use schema 1")
-    sboms = []
-    for subject, path in args.sbom:
-        with open(path, "rb") as source:
-            raw = source.read(MAX_SBOM + 1)
-        if len(raw) > MAX_SBOM:
-            parser.error(f"SBOM {path} exceeds 50 MiB")
-        sboms.append((subject, path, raw))
 
     opener = urllib.request.build_opener(NoRedirect())
     request = urllib.request.Request(endpoint, data=body, headers={
@@ -114,9 +107,21 @@ def main():
         parser.exit(1, "Build intake is unavailable. Replay the same receipt when service returns.\n")
     print("Build receipt", build_id)
 
+    # Read only now, one at a time: a file that can't be sent costs its own attachment, not the receipt or the others.
     failed = 0
-    for subject, path, raw in sboms:
+    for subject, path in args.sbom:
         label = subject or "whole build"
+        try:
+            with open(path, "rb") as source:
+                raw = source.read(MAX_SBOM + 1)
+        except OSError as error:
+            failed += 1
+            print(f"The SBOM for {label} could not be read ({type(error).__name__}).")
+            continue
+        if len(raw) > MAX_SBOM:
+            failed += 1
+            print(f"The SBOM for {label} exceeds {MAX_SBOM // (1024 * 1024)} MiB.")
+            continue
         try:
             result = send(opener, sbom_request(endpoint, token, build_id, subject, raw))
             print(f"SBOM for {label}: {result.get('format')} {result.get('specVersion')}, "

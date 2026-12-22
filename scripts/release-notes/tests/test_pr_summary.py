@@ -51,6 +51,26 @@ class ExtractSummaryTests(unittest.TestCase):
             body = f"## Summary\nPublic note.\n\n<!-- For example:\n{fence}\nexample\n-->\n\n## Testing\nInternal details."
             self.assertEqual(pr_summary.extract_summary(body), "Public note.")
 
+    def test_a_fence_inside_a_comment_begun_mid_line_does_not_hide_the_next_heading(self):
+        body = "## Summary\nPublic note. <!-- For example:\n```text\nexample\n-->\n\n## Testing\nInternal details."
+        self.assertEqual(pr_summary.extract_summary(body), "Public note.")
+
+    def test_a_fenced_block_after_an_unclosed_comment_marker_is_kept(self):
+        body = "## Summary\nOutlook reads <!--[if mso]> blocks:\n```html\n<!-- keep me -->\n```\nDone.\n## Testing\nNone."
+        self.assertEqual(pr_summary.extract_summary(body),
+                         "Outlook reads <!--[if mso]> blocks:\n```html\n<!-- keep me -->\n```\nDone.")
+
+    def test_whitespace_that_matters_is_kept(self):
+        for text in ("A  \nB", "```\na  \n\n\n\nb\n```\nDone.", "    first\n\n\n    second"):
+            with self.subTest(text):
+                self.assertEqual(pr_summary.extract_summary(f"## Summary\n\n{text}\n\n## Testing\nNone."), text)
+
+    def test_a_removed_comment_leaves_no_hard_break(self):
+        self.assertEqual(pr_summary.extract_summary("## Summary\nA <!-- x --> \nB"), "A\nB")
+
+    def test_a_summary_of_only_guidance_is_empty(self):
+        self.assertEqual(pr_summary.extract_summary("## Summary\n\n<!-- What changes. -->\n  \n## Testing\nNone."), "")
+
     def test_a_second_comment_after_a_closed_one_is_dropped(self):
         body = "## Summary\n<!-- one --> Kept. <!-- two\nlines -->\nDone.\n## Testing\nNone."
         self.assertEqual(pr_summary.extract_summary(body), "Kept.\nDone.")

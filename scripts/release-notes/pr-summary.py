@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Write the Summary section of the pull request that produced a commit.
 
-The text becomes the GitHub release body and the notes of the private build receipt, so nothing
-else from the pull request (areas, database, testing, checklist) or the git log is published.
+The text becomes the notes of the private build receipt, so the other pull request sections (areas,
+database, testing, checklist) and the git log stay out of them. The GitHub release does not carry it:
+it links to the Resgrid Changelog.
 
 The pull request is the one GitHub links to the commit (GET /repos/{repo}/commits/{sha}/pulls),
 preferring the one whose merge commit is the commit itself. When the pull request has no Summary
@@ -35,6 +36,7 @@ COMMENT_BLOCK = re.compile(r"^ {0,3}<!--")
 HTML_BLOCK = re.compile(r"^ {0,3}<(?:/?(?:details|summary|div|p|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6]|hr|center|pre)\b"
                         r"|/?[a-z][^<>]*>[ \t]*$)", re.IGNORECASE)
 BACKTICKS = re.compile(r"`+")
+LINE_END = re.compile(r"[ \t]*(?=\n|\Z)")
 BLANK_LINE = re.compile(r"\n[ \t]*\n")
 MAX_LENGTH = 100000
 
@@ -69,8 +71,18 @@ def strip_text_comments(text):
             break
         out.append(text[pos:start])
         pos = end + 3
+        rest = LINE_END.match(text, pos)
+        if rest:
+            # Spaces left around a removed comment must not become a hard line break.
+            out[-1] = out[-1].rstrip(" \t")
+            pos = rest.end()
     out.append(text[pos:])
     return "".join(out)
+
+
+def leaves_comment_open(text):
+    """Whether the text ends inside an HTML comment that a later "-->" would close."""
+    return strip_text_comments(text + "\n-->") != strip_text_comments(text) + "\n-->"
 
 
 def read_blocks(lines):
@@ -83,6 +95,13 @@ def read_blocks(lines):
         prose.clear()
         return [(line, False) for line in text]
 
+    def in_open_comment():
+        """Whether the fence at index is inside a comment begun mid-line: the comment ends below, and the fence never does.
+        (Strictly the fence wins, but then an example in the guidance would turn every later section into notes.)"""
+        opener = FENCE.match(lines[index]).group(1)
+        return (any("-->" in later for later in lines[index + 1:]) and leaves_comment_open("\n".join(prose))
+                and not any(closes_fence(FENCE.match(later), opener) for later in lines[index + 1:]))
+
     while index < len(lines):
         line = lines[index]
         marker = FENCE.match(line)
@@ -90,7 +109,7 @@ def read_blocks(lines):
             yield line, True
             if closes_fence(marker, fence):
                 fence = None
-        elif marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)):
+        elif marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)) and not in_open_comment():
             # (Backticks after the opening ones make it a code span, not a fence.)
             yield from flush()
             fence = marker.group(1)
@@ -103,12 +122,27 @@ def read_blocks(lines):
                 last += 1
                 end = lines[last].find("-->")
             # What follows the comment on its last line is text; an unclosed comment is text too.
-            prose.append(line if end < 0 else lines[last][end + 3:])
+            prose.append(line if end < 0 else lines[last][end + 3:].lstrip(" \t"))
             index = index if end < 0 else last
         else:
             prose.append(line)
         index += 1
     yield from flush()
+
+
+def join_lines(collected):
+    """The text of (line, is_code) pairs as written, less the blank lines around it and the runs of them that removed
+    comments leave in prose (code, fenced or indented, keeps its own)."""
+    out, blanks = [], []
+    for line, is_code in collected:
+        if not is_code and not line.strip():
+            blanks.append(line)
+            continue
+        if out:
+            out.extend(blanks if line.startswith(("    ", "\t")) else [""] * min(len(blanks), 1))
+        blanks = []
+        out.append(line)
+    return "\n".join(out).rstrip()
 
 
 def extract_summary(body):
@@ -150,10 +184,8 @@ def extract_summary(body):
             del collected[len(collected) - heading_lines:]
             break
         if collected is not None:
-            collected.append(line.rstrip())
-    if not collected:
-        return ""
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(collected)).strip()
+            collected.append((line, is_code))
+    return join_lines(collected or [])
 
 
 def find_pull_request(api, repo, commit, token):
@@ -226,7 +258,7 @@ def main():
         else:
             fallback = commit_subject(args.commit)
 
-    text = (summary or fallback)[:MAX_LENGTH].strip()
+    text = (summary or fallback)[:MAX_LENGTH].rstrip()
     with open(args.output, "w", encoding="utf-8", newline="\n") as output:
         output.write(text + "\n" if text else "")
     print(f"Release summary: {len(text)} characters")

@@ -7,6 +7,19 @@ import os
 from pathlib import Path
 
 
+def reusable(path, record):
+    """The bytes of an earlier attempt's receipt when it describes this same successful build, else None. The intake knows
+    a receipt by its content, so a retry must not send new notes, attempt or time for a build it may already hold."""
+    if not path or not path.is_file():
+        return None
+    raw = path.read_bytes()
+    previous = json.loads(raw)
+    same = ("schema", "project", "pipeline", "run", "job", "status", "product", "build", "ref", "commit", "artifacts")
+    if record["status"] != "succeeded" or any(previous.get(key) != record[key] for key in same):
+        return None
+    return raw
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--product", required=True)
@@ -15,6 +28,7 @@ def main():
     parser.add_argument("--status", choices=["succeeded", "failed", "cancelled"], default="succeeded")
     parser.add_argument("--notes", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--previous", type=Path, help="Receipt of an earlier attempt of this run, kept if it still applies")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     env = os.environ
@@ -28,7 +42,7 @@ def main():
         artifacts=json.loads(args.artifacts.read_text(encoding="utf-8")) if args.artifacts else [],
         runUrl=f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}',
     )
-    args.output.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    args.output.write_bytes(reusable(args.previous, record) or json.dumps(record, ensure_ascii=False).encode("utf-8"))
 
 
 if __name__ == "__main__":

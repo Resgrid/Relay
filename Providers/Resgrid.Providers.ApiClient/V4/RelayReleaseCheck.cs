@@ -104,11 +104,12 @@ public static partial class RelayReleaseCheck
 
 	/// <summary>
 	/// What a check may fail with. The I/O and access errors come from the token cache: a sign-in for an optional check must
-	/// not stop the relay because the rotated token could not be written.
+	/// not stop the relay because the rotated token could not be written. A FormatException is a malformed server URL.
 	/// </summary>
 	private static bool IsCheckFailure(Exception ex) =>
 		ex is HttpRequestException or OperationCanceledException or ResgridAuthenticationException or ArgumentException or
-			InvalidOperationException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException;
+			InvalidOperationException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException or
+			FormatException or NotSupportedException;
 
 	/// <summary>
 	/// Names the credential the releases were shown to, for the last-seen marker: by the client's credential scope (a hash),
@@ -123,7 +124,7 @@ public static partial class RelayReleaseCheck
 			using var client = new ResgridV4ApiClient(options);
 			return $"{client.CredentialScope}|{options.DepartmentId?.Trim()}|{CurrentPlatform}";
 		}
-		catch (Exception ex) when (IsCheckFailure(ex) || ex is FormatException or NotSupportedException)
+		catch (Exception ex) when (IsCheckFailure(ex))
 		{
 			return null;
 		}

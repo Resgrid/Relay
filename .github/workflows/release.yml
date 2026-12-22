@@ -12,7 +12,8 @@
 #                          win-x64, win-arm64           every mode (smtp, audio, radio, record, dispatch)
 #                          linux-x64, linux-arm64       smtp, record, dispatch (systemd unit and env example included)
 #                          osx-x64, osx-arm64           smtp, record, dispatch
-#          docker        the console as a container image on Docker Hub (linux/amd64; add linux/arm64 from the dispatch form)
+#          docker        the console as a container image on Docker Hub (linux/amd64; add linux/arm64 from the dispatch form),
+#                        after the other two: an image can't be public while an archive of its release can still fail
 # Stage 3  release       GitHub Release: every archive, SHA256SUMS, docker-image.txt and a link to the Resgrid Changelog
 #                        (manual releases only); then the private build receipt for Resgrid BackOffice release notes,
 #                        with the merged PR's Summary as its notes
@@ -72,6 +73,7 @@ env:
   DOTNET_NOLOGO: '1'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
+# Every action is pinned to a commit: these jobs build and publish what users run. The comment names its version.
 jobs:
   # ── Stage 0 ──────────────────────────────────────────────────────────────────────────────────────────────────────
   plan:
@@ -87,7 +89,7 @@ jobs:
       docker: ${{ steps.plan.outputs.docker }}
       docker_platforms: ${{ steps.plan.outputs.docker_platforms }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Resolve version and targets
@@ -143,7 +145,11 @@ jobs:
           prerelease=true
           if [ "$EVENT" = workflow_dispatch ] && [ "$IN_PRODUCTION" = true ]; then prerelease=false; fi
 
+          # Checked whole: a misspelt target would otherwise be left out of a version that can't be published again.
           targets="${IN_TARGETS:-all}"; targets="${targets// /}"
+          if ! [[ "$targets" =~ ^(all|(desktop|console|docker)(,(desktop|console|docker))*)$ ]]; then
+            echo "::error::Targets must be all, or a comma-separated list of desktop, console and docker."; exit 1
+          fi
           has() { [ "$targets" = all ] || [[ ",$targets," == *",$1,"* ]]; }
           desktop=false; console=false; docker=false
           has desktop && desktop=true
@@ -169,8 +175,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
       - run: dotnet restore "Resgrid Audio.sln"
@@ -191,8 +197,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
@@ -214,7 +220,7 @@ jobs:
           Compress-Archive -Path out/app/* -DestinationPath "dist/ResgridRelay-Desktop-$env:VERSION-${{ matrix.rid }}.zip"
           Get-ChildItem dist | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-desktop-${{ matrix.rid }}
           path: dist/*
@@ -240,8 +246,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
@@ -275,7 +281,7 @@ jobs:
           }
           Get-ChildItem dist | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-console-${{ matrix.rid }}
           path: dist/*
@@ -283,18 +289,21 @@ jobs:
 
   docker:
     name: docker
-    needs: [plan, test]
-    if: needs.plan.outputs.docker == 'true' && github.event_name == 'workflow_dispatch'
+    # After the archives (skipped ones are fine): pushing the image publishes it.
+    needs: [plan, test, desktop, console]
+    if: >-
+      ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && needs.test.result == 'success' && needs.plan.outputs.docker == 'true' && github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: BuildEnv
     outputs:
       # The pushed manifest digest: the build receipt records it so BackOffice can pin the image.
-      digest: ${{ steps.push.outputs.digest }}
+      digest: ${{ steps.image.outputs.digest }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check Docker Hub configuration
         shell: bash
@@ -303,27 +312,50 @@ jobs:
         run: |
           if [ -z "$DOCKERHUB_USERNAME" ]; then echo "::error::The DOCKERHUB_USERNAME secret is required."; exit 1; fi
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.DOCKER_IMAGE }}
           tags: |
             type=raw,value=${{ needs.plan.outputs.version }}
             type=raw,value=latest,enable=${{ needs.plan.outputs.prerelease != 'true' }}
             type=sha,prefix=sha-
+          labels: |
+            com.resgrid.relay.run=${{ github.run_id }}
 
+      # A re-run after a failure past the push keeps the image this run already published: a rebuild would give the same
+      # version another digest. An image of another run is never touched.
+      - name: Look for an image this run already pushed
+        id: existing
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$DOCKER_IMAGE:$VERSION"
+          if ! digest="$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
+            if grep -qi 'not found' inspect.err; then echo "$image is not published yet."; exit 0; fi
+            cat inspect.err; echo "::error::Could not check whether $image is already published."; exit 1
+          fi
+          docker buildx imagetools inspect "$image" --format '{{json .Image}}' > image.json
+          if ! grep -Eq "\"com\.resgrid\.relay\.run\": *\"$GITHUB_RUN_ID\"" image.json; then
+            echo "::error::$image was published by another run."; exit 1
+          fi
+          echo "Keeping $image@$digest from an earlier attempt."
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # The version tag only; the other tags are pointed at this digest once it is recorded.
       - name: Build and push
         id: push
-        uses: docker/build-push-action@v6
+        if: steps.existing.outputs.digest == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
@@ -331,39 +363,57 @@ jobs:
           push: true
           build-args: |
             BUILD_VERSION=${{ needs.plan.outputs.version }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.DOCKER_IMAGE }}:${{ env.VERSION }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Record the image tags
+      - name: Record the image
+        id: image
         shell: bash
         env:
+          DIGEST: ${{ steps.existing.outputs.digest || steps.push.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
           PLATFORMS: ${{ needs.plan.outputs.docker_platforms }}
         run: |
+          set -euo pipefail
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          { echo "Docker image: $DOCKER_IMAGE"; echo "Platforms: $PLATFORMS"; echo; echo "Tags:"; printf '%s\n' "$TAGS"; } > dist/docker-image.txt
+          { echo "Docker image: $DOCKER_IMAGE"; echo "Digest: $DIGEST"; echo "Platforms: $PLATFORMS"; echo; echo "Tags:"; printf '%s\n' "$TAGS"; } > dist/docker-image.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: relay-docker
           path: dist/docker-image.txt
           if-no-files-found: error
+          overwrite: true
+
+      - name: Add the other tags
+        shell: bash
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            if [ -z "$tag" ] || [ "$tag" = "$DOCKER_IMAGE:$VERSION" ]; then continue; fi
+            docker buildx imagetools create --tag "$tag" "$DOCKER_IMAGE@$DIGEST"
+          done <<< "$TAGS"
 
   # ── Stage 3 ──────────────────────────────────────────────────────────────────────────────────────────────────────
   release:
     name: release
-    needs: [plan, desktop, console, docker]
+    needs: [plan, test, desktop, console, docker]
     # Runs when every selected target succeeded (skipped targets are fine, failed ones are not).
-    if: ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') && needs.plan.result == 'success' }}
+    if: >-
+      ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: BuildEnv
     permissions:
       contents: write
       pull-requests: read
-    # Actions are pinned to commits here: this job can write releases and holds the BuildEnv secrets.
     steps:
       # The receipt scripts (scripts/release-notes); checked out first, as checkout empties the workspace.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -451,13 +501,24 @@ jobs:
           make_latest: ${{ needs.plan.outputs.prerelease != 'true' }}
           fail_on_unmatched_files: false
 
+      # A re-run must replay the receipt BackOffice may already hold, not a new one. (By pattern: finding none is no error,
+      # and a failed download stops the receipt steps rather than replacing the original.)
+      - name: Fetch the receipt of an earlier attempt
+        id: previous
+        if: always() && steps.checksums.outcome == 'success' && github.run_attempt > 1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-receipt
+          path: previous
+          merge-multiple: true
+
       # Private build receipt for Resgrid BackOffice (the same intake as the Core and Omni workflows). Its notes are the
       # release summary above (made here if that step did not run). Its artifacts are every archive with its file digest, and the Docker image as "relay" with the
       # pushed digest, which BackOffice needs to confirm a shipment and to nominate an appliance build. A run that fails
       # after the files were assembled still records a failed receipt.
       - name: Save private CI receipt
         id: receipt
-        if: always() && steps.checksums.outcome == 'success'
+        if: always() && steps.checksums.outcome == 'success' && steps.previous.outcome != 'failure' && steps.previous.outcome != 'cancelled'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -478,14 +539,20 @@ jobs:
           python3 scripts/release-notes/relay-artifacts.py --dist dist --version "$VERSION" "${docker_args[@]}" \
             --output release-artifacts.json
           python3 scripts/release-notes/github-receipt.py --product relay --build "$VERSION" --job release \
-            --status "$receipt_status" --notes release-summary.md --artifacts release-artifacts.json --output release-build.json
+            --status "$receipt_status" --notes release-summary.md --artifacts release-artifacts.json \
+            --previous previous/release-build.json --output release-build.json
+          # The earlier receipt again, byte for byte: its SBOMs go with it, and the retained bundle stays as it is.
+          if cmp -s previous/release-build.json release-build.json; then
+            if [ -d previous/sboms ]; then cp -R previous/sboms .; fi
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # SBOMs published with the release that ships this build: one per archive (Syft over its extracted files) and one
       # for the Docker image (by its pushed digest), each attached to the receipt artifact of the same name. A failed
       # scan leaves that artifact without one; BackOffice warns about it at Go Live and does not block.
       - name: Install Syft
         id: syft
-        if: always() && steps.receipt.outcome == 'success'
+        if: always() && steps.receipt.outcome == 'success' && steps.receipt.outputs.reused != 'true'
         continue-on-error: true
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
@@ -528,7 +595,7 @@ jobs:
 
       # Before the submission, whose retries can use up the job's time limit: the files to replay must exist by then.
       - name: Retain receipt for replay
-        if: always() && steps.receipt.outcome == 'success'
+        if: always() && steps.receipt.outcome == 'success' && steps.receipt.outputs.reused != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-receipt

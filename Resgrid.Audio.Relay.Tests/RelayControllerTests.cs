@@ -137,6 +137,25 @@ namespace Resgrid.Audio.Relay.Tests
 		}
 
 		[Test]
+		public async Task StopAll_WithManyTeardownsEndingTogether_EmptiesTheRunningServices()
+		{
+			// Without a UI thread the teardowns update the collection from their own threads.
+			for (var round = 0; round < 50; round++)
+			{
+				var services = new List<FakeService>();
+				for (var i = 0; i < 16; i++)
+				{
+					services.Add(Start("mode" + i));
+					services[i].ReleaseTeardown();
+				}
+
+				await _controller.StopAllAsync().WaitAsync(Long);
+
+				_controller.RunningServices.Should().BeEmpty();
+			}
+		}
+
+		[Test]
 		public void Start_AfterBeginShutdown_IsRefused()
 		{
 			_controller.BeginShutdown();

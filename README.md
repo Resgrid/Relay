@@ -93,7 +93,8 @@ its artifact; the Resgrid release that ships the build publishes them. A failed 
 one. Set the `RESGRID_RELEASE_NOTES_URL` variable and the `RESGRID_RELEASE_PRODUCER_TOKEN` secret on the `BuildEnv`
 environment; without the URL nothing is sent. Every run keeps the receipt and its SBOMs as a run artifact for 14 days, to
 replay with `submit-build.py`. A published version is never rebuilt: to finish a release that failed part-way, re-run its
-failed jobs.
+failed jobs (GitHub allows it for 30 days), which keeps an image already pushed and a receipt already made. After that, use
+a new version.
 
 ## Solution layout
 
