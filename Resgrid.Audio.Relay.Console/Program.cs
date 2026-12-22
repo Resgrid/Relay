@@ -184,12 +184,12 @@ namespace Resgrid.Audio.Relay.Console
 						var message = $"Relay {(update.Security ? "security update" : "update")} available: {update.Version}.";
 						if (update.Security)
 						{
-							Log.Warning("Relay security update available: {Version} ({Destination})", update.Version, update.Destination);
+							Serilog.Log.Warning("Relay security update available: {Version} ({Destination})", update.Version, update.Destination);
 							Cli.Error.WriteLine(message);
 						}
 						else
 						{
-							Log.Information("Relay update available: {Version} ({Destination})", update.Version, update.Destination);
+							Serilog.Log.Information("Relay update available: {Version} ({Destination})", update.Version, update.Destination);
 							Cli.WriteLine(message);
 						}
 					}
