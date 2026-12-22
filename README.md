@@ -91,7 +91,9 @@ release-notes intake (`scripts/release-notes`): that summary, every archive with
 With it go the SBOMs of the build: Syft scans each archive and the Docker image, and each CycloneDX SBOM is attached to
 its artifact; the Resgrid release that ships the build publishes them. A failed scan only leaves that artifact without
 one. Set the `RESGRID_RELEASE_NOTES_URL` variable and the `RESGRID_RELEASE_PRODUCER_TOKEN` secret on the `BuildEnv`
-environment; without the URL the receipt and its SBOMs are kept as a run artifact for 14 days.
+environment; without the URL nothing is sent. Every run keeps the receipt and its SBOMs as a run artifact for 14 days, to
+replay with `submit-build.py`. A published version is never rebuilt: to finish a release that failed part-way, re-run its
+failed jobs.
 
 ## Solution layout
 

@@ -21,7 +21,7 @@ namespace Resgrid.Audio.Relay.Services
 		/// <summary>Show a Windows notification when a relay mode faults.</summary>
 		public bool NotifyOnFault { get; set; } = true;
 
-		/// <summary>Last-seen Relay release version per (server|department|profile|platform) scope.</summary>
+		/// <summary>Last-seen Relay release version per (credential|department|platform) scope (RelayReleaseCheck.ReleaseScopeKey).</summary>
 		public Dictionary<string, string> LastSeenReleaseVersions { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 	}
 

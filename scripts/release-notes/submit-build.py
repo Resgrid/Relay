@@ -7,6 +7,7 @@ and SBOM files is safe: the intake answers an exact repeat with the records it a
 """
 import argparse
 import gzip
+import http.client
 import json
 import os
 import time
@@ -64,7 +65,9 @@ def send(opener, request):
                 raise Rejected(error.code) from None
             raw_delay = error.headers.get("Retry-After", "")
             delay = min(int(raw_delay), 60) if raw_delay.isdigit() else 2 ** attempt
-        except (urllib.error.URLError, TimeoutError):
+        except (OSError, http.client.HTTPException, json.JSONDecodeError):
+            # URLError, timeouts and resets are OSErrors; an answer cut off mid-read is an HTTPException (IncompleteRead) or
+            # incomplete JSON. The intake may have recorded the request by then, and answers the exact repeat the same way.
             delay = 2 ** attempt
         if attempt < 4:
             time.sleep(delay)

@@ -9,7 +9,7 @@
              Foreground="{DynamicResource TextFillColorPrimaryBrush}"
              d:DataContext="{d:DesignInstance Type=vm:AboutViewModel}"
              d:DesignHeight="450" d:DesignWidth="800">
-    <Grid Margin="24">
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto">
         <StackPanel VerticalAlignment="Top" MaxWidth="560" HorizontalAlignment="Left">
             <TextBlock Text="{Binding Title}" FontSize="24" FontWeight="SemiBold" />
 
@@ -49,6 +49,16 @@
                                         <TextBlock FontWeight="SemiBold" Text="{Binding Title}" TextWrapping="Wrap" />
                                         <TextBlock FontSize="11" Opacity="0.65" Text="{Binding Version}" />
                                         <TextBlock Margin="0,4,0,0" Text="{Binding SummaryText}" TextWrapping="Wrap" />
+                                        <ItemsControl ItemsSource="{Binding Items}" Focusable="False">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="0,6,0,0">
+                                                        <TextBlock FontWeight="Medium" Text="{Binding Title}" TextWrapping="Wrap" />
+                                                        <TextBlock Opacity="0.8" Text="{Binding BodyText}" TextWrapping="Wrap" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
                                     </StackPanel>
                                 </Border>
                             </DataTemplate>
@@ -69,5 +79,5 @@
                 </StackPanel>
             </ui:Card>
         </StackPanel>
-    </Grid>
+    </ScrollViewer>
 </UserControl>

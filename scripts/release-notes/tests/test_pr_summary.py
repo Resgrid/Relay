@@ -46,6 +46,37 @@ class ExtractSummaryTests(unittest.TestCase):
         body = "## Summary\nPress the ` key.\n\n<!-- guidance -->\nDone `here`."
         self.assertEqual(pr_summary.extract_summary(body), "Press the ` key.\n\nDone `here`.")
 
+    def test_a_fence_inside_a_closed_comment_does_not_hide_the_next_heading(self):
+        for fence in ("```text", "~~~"):
+            body = f"## Summary\nPublic note.\n\n<!-- For example:\n{fence}\nexample\n-->\n\n## Testing\nInternal details."
+            self.assertEqual(pr_summary.extract_summary(body), "Public note.")
+
+    def test_a_second_comment_after_a_closed_one_is_dropped(self):
+        body = "## Summary\n<!-- one --> Kept. <!-- two\nlines -->\nDone.\n## Testing\nNone."
+        self.assertEqual(pr_summary.extract_summary(body), "Kept.\nDone.")
+
+    def test_a_code_span_of_three_backticks_is_not_a_fence(self):
+        body = "## Summary\n```relay run``` starts it.\n\n## Testing\nInternal details."
+        self.assertEqual(pr_summary.extract_summary(body), "```relay run``` starts it.")
+
+    def test_a_setext_heading_ends_the_summary(self):
+        body = "## Summary\nPublic note.\n\nTesting\n-------\nInternal details."
+        self.assertEqual(pr_summary.extract_summary(body), "Public note.")
+
+    def test_a_setext_summary_is_found_and_keeps_lower_headings(self):
+        body = "Intro\n=====\nSkipped.\n\nSummary\n---\nPublic note.\n\n### Detail\nMore.\n\nTesting\n---\nInternal."
+        self.assertEqual(pr_summary.extract_summary(body), "Public note.\n\n### Detail\nMore.")
+
+    def test_a_lower_level_setext_heading_stays_in_the_summary(self):
+        body = "# Summary\nPublic note.\n\nDetail\n---\nMore.\n\nTesting\n===\nInternal."
+        self.assertEqual(pr_summary.extract_summary(body), "Public note.\n\nDetail\n---\nMore.")
+
+    def test_a_rule_is_not_a_setext_heading(self):
+        for block in ("Note.\n\n---\nMore.", "- item\nlazy text\n---\nMore.", "- item\n\n  second paragraph\n---\nMore.",
+                      "> quote\n---\nMore.", "<details>\n---\nMore.", "```\ntext\n---\n```\nMore."):
+            with self.subTest(block):
+                self.assertEqual(pr_summary.extract_summary(f"## Summary\n{block}\n\n## Testing\nInternal."), block)
+
 
 class FindPullRequestTests(unittest.TestCase):
     def test_a_non_https_api_url_is_refused(self):

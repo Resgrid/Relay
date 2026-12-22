@@ -27,6 +27,13 @@ from pathlib import Path
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+CONTAINER = re.compile(r"^ {0,3}(?:>|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))")
+COMMENT_BLOCK = re.compile(r"^ {0,3}<!--")
+# The block tags pull requests use, or a tag alone on its line; inline HTML starts an ordinary paragraph.
+HTML_BLOCK = re.compile(r"^ {0,3}<(?:/?(?:details|summary|div|p|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6]|hr|center|pre)\b"
+                        r"|/?[a-z][^<>]*>[ \t]*$)", re.IGNORECASE)
 BACKTICKS = re.compile(r"`+")
 BLANK_LINE = re.compile(r"\n[ \t]*\n")
 MAX_LENGTH = 100000
@@ -66,46 +73,82 @@ def strip_text_comments(text):
     return "".join(out)
 
 
-def strip_comments(lines):
-    """The lines without closed HTML comments (the template's guidance), leaving fenced code blocks and code spans alone."""
-    out, prose, fence = [], [], None
-    for line in lines:
+def read_blocks(lines):
+    """Yield (line, is_code) without closed HTML comments (the template's guidance), leaving fenced code blocks and code
+    spans alone. A comment that starts a line is a block of its own (CommonMark), so a fence inside it opens nothing."""
+    lines, prose, fence, index = list(lines), [], None, 0
+
+    def flush():
+        text = strip_text_comments("\n".join(prose)).split("\n") if prose else []
+        prose.clear()
+        return [(line, False) for line in text]
+
+    while index < len(lines):
+        line = lines[index]
         marker = FENCE.match(line)
         if fence:
-            out.append(line)
+            yield line, True
             if closes_fence(marker, fence):
                 fence = None
-        elif marker:
-            out.extend(strip_text_comments("\n".join(prose)).split("\n") if prose else [])
-            prose, fence = [], marker.group(1)
-            out.append(line)
+        elif marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)):
+            # (Backticks after the opening ones make it a code span, not a fence.)
+            yield from flush()
+            fence = marker.group(1)
+            yield line, True
+        elif COMMENT_BLOCK.match(line):
+            yield from flush()
+            start, last = line.index("<!--") + 4, index
+            end = line.find("-->", start)
+            while end < 0 and last + 1 < len(lines):
+                last += 1
+                end = lines[last].find("-->")
+            # What follows the comment on its last line is text; an unclosed comment is text too.
+            prose.append(line if end < 0 else lines[last][end + 3:])
+            index = index if end < 0 else last
         else:
             prose.append(line)
-    out.extend(strip_text_comments("\n".join(prose)).split("\n") if prose else [])
-    return out
+        index += 1
+    yield from flush()
 
 
 def extract_summary(body):
     """Return the text under the first "Summary" heading, without HTML comments, or ""."""
-    lines = strip_comments((body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"))
-    collected, level, fence = None, 0, None
-    for line in lines:
-        marker = FENCE.match(line)
-        if fence:
-            if closes_fence(marker, fence):
-                fence = None
-        elif marker:
-            fence = marker.group(1)
-        else:
-            heading = HEADING.match(line)
-            if heading:
-                depth, title = len(heading.group(1)), (heading.group(2) or "").strip()
-                if collected is None:
-                    if title.rstrip(":").strip().lower() == "summary":
-                        collected, level = [], depth
-                    continue
-                if depth <= level:
-                    break
+    collected, level = None, 0
+    # The open paragraph's lines (a Setext underline makes them a heading), whether an open list, quote, HTML or indented
+    # code block holds the text instead (a "---" below it is a rule), and whether an indented line would continue a list.
+    paragraph, contained, in_list = [], False, False
+    for line, is_code in read_blocks((body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        depth, title, heading_lines = 0, "", 0
+        heading = None if is_code else HEADING.match(line)
+        underline = None if is_code or not paragraph else SETEXT.match(line)
+        if is_code or not line.strip():
+            paragraph, contained = [], False
+        elif heading:
+            depth, title = len(heading.group(1)), heading.group(2) or ""
+            paragraph, contained, in_list = [], False, False
+        elif underline:
+            depth, title, heading_lines = 1 if underline.group(1)[0] == "=" else 2, " ".join(paragraph), len(paragraph)
+            paragraph = []
+        elif RULE.match(line):
+            paragraph, contained, in_list = [], False, False
+        elif CONTAINER.match(line):
+            paragraph, contained, in_list = [], True, True
+        elif not contained:
+            indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+            if not paragraph and (indent >= 4 or in_list and indent >= 2 or HTML_BLOCK.match(line)):
+                contained = True
+            else:
+                paragraph.append(line.strip())
+                in_list = False
+
+        if depth and collected is None:
+            if title.strip().rstrip(":").strip().lower() == "summary":
+                collected, level = [], depth
+            continue
+        if depth and depth <= level:
+            # The text of a Setext heading was collected before its underline showed what it was.
+            del collected[len(collected) - heading_lines:]
+            break
         if collected is not None:
             collected.append(line.rstrip())
     if not collected:

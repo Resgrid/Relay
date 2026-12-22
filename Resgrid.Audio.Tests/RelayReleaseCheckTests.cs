@@ -3,6 +3,7 @@ using NUnit.Framework;
 using Resgrid.Providers.ApiClient.V4;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -116,6 +117,113 @@ namespace Resgrid.Audio.Tests
 			var unsupported = await RelayReleaseCheck.CheckWhatsNewAsync(options, "2026.12.2", CancellationToken.None, olderServerHandler, installedVersionOverride: "2026.12.4");
 			unsupported.Should().BeNull();
 		}
+
+		[Test]
+		public void SafeDestinationComparesTheConfiguredOriginWithItsPort()
+		{
+			RelayReleaseCheck.SafeDestination("https://dispatch.example.gov:8443/releases", "https://dispatch.example.gov:8443").Should().BeTrue();
+			RelayReleaseCheck.SafeDestination("https://dispatch.example.gov/releases", "https://dispatch.example.gov:8443").Should().BeFalse();
+			RelayReleaseCheck.SafeDestination("https://dispatch.example.gov:8443/releases", "https://dispatch.example.gov").Should().BeFalse();
+			RelayReleaseCheck.SafeDestination("https://user:pass@dispatch.example.gov:8443/releases", "https://dispatch.example.gov:8443").Should().BeFalse();
+			RelayReleaseCheck.SafeDestination("https://resgrid.com:8443/changelog").Should().BeFalse();
+		}
+
+		[Test]
+		public void CalendarVersionsUseAsciiDigitsOnly()
+		{
+			RelayReleaseCheck.IsCalendarVersion("2026.12.12").Should().BeTrue();
+			RelayReleaseCheck.IsCalendarVersion("2026.12.1\u0662").Should().BeFalse();
+		}
+
+		[Test]
+		public async Task AMissingVersionDropsOnlyItsOwnEntry()
+		{
+			var mixedReleases = await WhatsNewAsync("""
+				{ "Data": { "UpdateAvailable": { "Version": "2026.12.5" }, "Releases": [{ "Title": "No version" }, { "Version": null }, { "Version": "2026.12.4" }] } }
+				""");
+			mixedReleases.UpdateAvailable.Version.Should().Be("2026.12.5");
+			mixedReleases.Releases.Should().ContainSingle(r => r.Version == "2026.12.4");
+
+			var nullUpdate = await WhatsNewAsync("""
+				{ "Data": { "UpdateAvailable": { "Version": null }, "Releases": [{ "Version": "2026.12.4" }] } }
+				""");
+			nullUpdate.UpdateAvailable.Should().BeNull();
+			nullUpdate.Releases.Should().ContainSingle();
+
+			static Task<RelayWhatsNewPayload> WhatsNewAsync(string body) => RelayReleaseCheck.CheckWhatsNewAsync(SystemKeyOptions(), null,
+				CancellationToken.None, new RecordingHandler(_ => Json(HttpStatusCode.OK, body)), "2026.12.2");
+		}
+
+		[Test]
+		public async Task NoUpdateIsToldFromAFailedCheck()
+		{
+			(await CheckAsync(_ => Json(HttpStatusCode.OK, """{ "Data": null }"""))).Should().Be(new RelayUpdateCheckResult(true, null));
+			(await CheckAsync(_ => Json(HttpStatusCode.NotFound, "{}"))).Completed.Should().BeFalse();
+			(await CheckAsync(_ => throw new HttpRequestException("offline"))).Completed.Should().BeFalse();
+			(await CheckAsync(_ => Json(HttpStatusCode.OK, """{ "Data": { "Version": null } }"""))).Completed.Should().BeFalse();
+
+			static Task<RelayUpdateCheckResult> CheckAsync(Func<HttpRequestMessage, HttpResponseMessage> responder) =>
+				RelayReleaseCheck.CheckForUpdateAsync(SystemKeyOptions(), CancellationToken.None, new RecordingHandler(responder), "2026.12.2");
+		}
+
+		[Test]
+		public async Task AnUnwritableTokenCacheOnlyFailsTheCheck()
+		{
+			var folder = Path.Combine(Path.GetTempPath(), "relay-release-check-" + Guid.NewGuid().ToString("N"));
+			var cachePath = Path.Combine(folder, "token.json");
+			// A directory where the cache's temporary file goes: writing the token fails after a successful sign-in.
+			Directory.CreateDirectory(cachePath + ".tmp");
+			try
+			{
+				var options = RefreshTokenOptions("refresh-1");
+				options.TokenCachePath = cachePath;
+				var signIns = 0;
+				var handler = new RecordingHandler(req =>
+				{
+					if (req.RequestUri.AbsolutePath.EndsWith("openid-configuration", StringComparison.Ordinal))
+						return Json(HttpStatusCode.OK, """{ "token_endpoint": "https://api.resgrid.test/connect/token" }""");
+					signIns++;
+					return Json(HttpStatusCode.OK, """{ "access_token": "access", "refresh_token": "refresh-2", "expires_in": 3600 }""");
+				});
+
+				(await RelayReleaseCheck.CheckAsync(options, CancellationToken.None, handler, "2026.12.2")).Should().BeNull();
+				(await RelayReleaseCheck.CheckWhatsNewAsync(options, null, CancellationToken.None, handler, "2026.12.2")).Should().BeNull();
+				signIns.Should().Be(2);
+			}
+			finally
+			{
+				Directory.Delete(folder, recursive: true);
+			}
+		}
+
+		[Test]
+		public void ReleaseScopeKeyTellsProfilesOnOneClientIdApartWithoutTheirSecrets()
+		{
+			var first = RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions("refresh-1"));
+			first.Should().NotBeNullOrWhiteSpace().And.NotContain("refresh-1");
+			RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions("refresh-1")).Should().Be(first);
+			RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions("refresh-2")).Should().NotBe(first);
+			RelayReleaseCheck.ReleaseScopeKey(RefreshTokenOptions(null)).Should().BeNull();
+			RelayReleaseCheck.ReleaseScopeKey(null).Should().BeNull();
+		}
+
+		private static ResgridApiClientOptions SystemKeyOptions() => new ResgridApiClientOptions
+		{
+			BaseUrl = "https://api.resgrid.test",
+			ClientId = "relay-test",
+			ClientSecret = "secret",
+			GrantType = ResgridAuthGrantType.SystemApiKey,
+			SystemApiKey = "test-key"
+		};
+
+		private static ResgridApiClientOptions RefreshTokenOptions(string refreshToken) => new ResgridApiClientOptions
+		{
+			BaseUrl = "https://api.resgrid.test",
+			ClientId = "relay-test",
+			ClientSecret = "secret",
+			GrantType = ResgridAuthGrantType.RefreshToken,
+			RefreshToken = refreshToken
+		};
 
 		private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
 			new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

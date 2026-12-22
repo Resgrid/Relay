@@ -74,21 +74,15 @@ namespace Resgrid.Audio.Relay.ViewModels
 
 		private RelayUpdate _available;
 
-		private string BuildReleaseScopeKey(ResgridApiClientOptions options)
-		{
-			var server = (options?.BaseUrl ?? "").Trim().TrimEnd('/').ToLowerInvariant();
-			var dept = (options?.DepartmentId ?? "").Trim();
-			var profile = (options?.ClientId ?? options?.GrantType.ToString() ?? "default").Trim().ToLowerInvariant();
-			return $"{server}|{dept}|{profile}|{RelayReleaseCheck.CurrentPlatform}";
-		}
-
 		[RelayCommand]
 		private async Task CheckForUpdateAsync(CancellationToken cancellationToken)
 		{
 			var options = _configuration?.Current?.Resgrid;
-			var scopeKey = BuildReleaseScopeKey(options);
+			// Null when the profile cannot be identified: the marker is then neither read nor written.
+			var scopeKey = RelayReleaseCheck.ReleaseScopeKey(options);
 			var lastSeen = _desktop?.GetLastSeenReleaseVersion(scopeKey);
 			var whatsNew = await RelayReleaseCheck.CheckWhatsNewAsync(options, lastSeen, cancellationToken);
+			var completed = whatsNew != null;
 			if (whatsNew != null)
 			{
 				_available = whatsNew.UpdateAvailable;
@@ -101,11 +95,13 @@ namespace Resgrid.Audio.Relay.ViewModels
 			}
 			else
 			{
-				_available = await RelayReleaseCheck.CheckAsync(options, cancellationToken);
+				var result = await RelayReleaseCheck.CheckForUpdateAsync(options, cancellationToken);
+				completed = result.Completed;
+				_available = result.Update;
 			}
 
-			UpdateStatus = _available == null
-				? "No update reported by the server."
+			UpdateStatus = !completed ? "The update check is unavailable: this server gave no usable answer, or this is not a release build."
+				: _available == null ? "No update reported by the server."
 				: $"{(_available.Security ? "Security update" : "Update")} available: {_available.Version}";
 		}
 

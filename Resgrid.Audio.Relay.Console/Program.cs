@@ -184,18 +184,23 @@ namespace Resgrid.Audio.Relay.Console
 						var message = $"Relay {(update.Security ? "security update" : "update")} available: {update.Version}.";
 						if (update.Security)
 						{
-							Serilog.Log.Warning("Relay security update available: {Version} ({Destination})", update.Version, update.Destination);
+							Serilog.Log.Warning("Relay security update available: {Version}", update.Version);
 							Cli.Error.WriteLine(message);
 						}
 						else
 						{
-							Serilog.Log.Information("Relay update available: {Version} ({Destination})", update.Version, update.Destination);
+							Serilog.Log.Information("Relay update available: {Version}", update.Version);
 							Cli.WriteLine(message);
 						}
 					}
 				} while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
 			}
 			catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+			catch (Exception ex)
+			{
+				// RunAsync awaits this in a finally: an optional check must never replace the mode's own outcome.
+				Serilog.Log.Warning(ex, "The Relay update check stopped");
+			}
 		}
 
 		/// <summary>
