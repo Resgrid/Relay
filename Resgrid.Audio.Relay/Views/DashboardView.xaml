@@ -37,6 +37,8 @@
                              Fill="{Binding OverallState, Converter={StaticResource StateBrush}}" />
                     <TextBlock Text="{Binding SummaryText}" VerticalAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
+                <TextBlock Text="{Binding ReleaseNotice}" Margin="0,6,0,0" FontWeight="SemiBold" TextWrapping="Wrap"
+                           Visibility="{Binding HasReleaseNotice, Converter={x:Static conv:BoolToVisibilityConverter.Instance}}" />
                 <!-- Outcome of the last Start/Restart here (survives the tile going away with its service). -->
                 <TextBlock Text="{Binding StatusMessage}" Margin="0,6,0,0" Opacity="0.8" TextWrapping="Wrap"
                            Visibility="{Binding HasStatusMessage, Converter={x:Static conv:BoolToVisibilityConverter.Instance}}" />

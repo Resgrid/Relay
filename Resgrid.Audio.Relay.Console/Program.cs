@@ -145,7 +145,17 @@ namespace Resgrid.Audio.Relay.Console
 
 				await using (service)
 				{
-					await service.StartAsync(cancellationTokenSource.Token).ConfigureAwait(false);
+					using var updateStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationTokenSource.Token);
+					var updateCheck = ReportUpdatesAsync(hostOptions, updateStop.Token);
+					try
+					{
+						await service.StartAsync(cancellationTokenSource.Token).ConfigureAwait(false);
+					}
+					finally
+					{
+						await updateStop.CancelAsync().ConfigureAwait(false);
+						await updateCheck.ConfigureAwait(false);
+					}
 				}
 
 				if (service.State != RelayServiceState.Faulted)
@@ -158,6 +168,38 @@ namespace Resgrid.Audio.Relay.Console
 			finally
 			{
 				Cli.CancelKeyPress -= cancelHandler;
+			}
+		}
+
+		private static async Task ReportUpdatesAsync(RelayHostOptions options, CancellationToken token)
+		{
+			using var timer = new PeriodicTimer(TimeSpan.FromDays(1));
+			try
+			{
+				do
+				{
+					var update = await Resgrid.Providers.ApiClient.V4.RelayReleaseCheck.CheckAsync(options.Resgrid, token).ConfigureAwait(false);
+					if (update != null)
+					{
+						var message = $"Relay {(update.Security ? "security update" : "update")} available: {update.Version}.";
+						if (update.Security)
+						{
+							Serilog.Log.Warning("Relay security update available: {Version}", update.Version);
+							Cli.Error.WriteLine(message);
+						}
+						else
+						{
+							Serilog.Log.Information("Relay update available: {Version}", update.Version);
+							Cli.WriteLine(message);
+						}
+					}
+				} while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
+			}
+			catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+			catch (Exception ex)
+			{
+				// RunAsync awaits this in a finally: an optional check must never replace the mode's own outcome.
+				Serilog.Log.Warning(ex, "The Relay update check stopped");
 			}
 		}
 

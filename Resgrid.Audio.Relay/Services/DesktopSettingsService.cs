@@ -20,6 +20,9 @@ namespace Resgrid.Audio.Relay.Services
 
 		/// <summary>Show a Windows notification when a relay mode faults.</summary>
 		public bool NotifyOnFault { get; set; } = true;
+
+		/// <summary>Last-seen Relay release version per (credential|department|platform) scope (RelayReleaseCheck.ReleaseScopeKey).</summary>
+		public Dictionary<string, string> LastSeenReleaseVersions { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 	}
 
 	/// <summary>
@@ -61,6 +64,22 @@ namespace Resgrid.Audio.Relay.Services
 			Save();
 		}
 
+		public string GetLastSeenReleaseVersion(string scopeKey)
+		{
+			if (string.IsNullOrWhiteSpace(scopeKey) || Current.LastSeenReleaseVersions == null)
+				return null;
+			return Current.LastSeenReleaseVersions.TryGetValue(scopeKey, out var value) ? value : null;
+		}
+
+		public void SetLastSeenReleaseVersion(string scopeKey, string version)
+		{
+			if (string.IsNullOrWhiteSpace(scopeKey) || string.IsNullOrWhiteSpace(version))
+				return;
+			Current.LastSeenReleaseVersions ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+			Current.LastSeenReleaseVersions[scopeKey] = version.Trim();
+			Save();
+		}
+
 		public void Save()
 		{
 			try
@@ -89,6 +108,7 @@ namespace Resgrid.Audio.Relay.Services
 					if (settings != null)
 					{
 						settings.AutoStartModes ??= new List<string>();
+						settings.LastSeenReleaseVersions ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 						return settings;
 					}
 				}

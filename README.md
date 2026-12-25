@@ -81,8 +81,20 @@ Each [GitHub release](../../releases) has self-contained builds (no .NET install
 | `ResgridRelay-Console-<version>-osx-x64.tar.gz`, `…-osx-arm64.tar.gz` | macOS | smtp, record, dispatch |
 | Docker `resgridllc/resgridrelay:<version>` | Linux containers | smtp, record, dispatch |
 
-Releases are built by [.github/workflows/release.yml](.github/workflows/release.yml) on every merge to `master` (version
-`2.1.<run>`), on a `v*` tag, or on demand; [ci.yml](.github/workflows/ci.yml) builds and tests every pull request.
+Releases are built by [.github/workflows/release.yml](.github/workflows/release.yml) on demand from `master`, with
+a calendar version (`YYYY.M.N`) reserved in BackOffice; a merge to `master` only makes a candidate build (`0.0.<run>`)
+kept as private CI artifacts. [ci.yml](.github/workflows/ci.yml) builds and tests every pull request.
+The release notes are the `## Summary` section of the merged pull request ([template](.github/pull_request_template.md));
+the rest of the description is not used, and the GitHub release links to the
+[Resgrid Changelog](https://resgrid.com/changelog?product=relay). Each release or candidate build sends a private build receipt to Resgrid's
+release-notes intake (`scripts/release-notes`): that summary, every archive with its digest and the Docker image digest.
+With it go the SBOMs of the build: Syft scans each archive and the Docker image, and each CycloneDX SBOM is attached to
+its artifact; the Resgrid release that ships the build publishes them. A failed scan only leaves that artifact without
+one. Set the `RESGRID_RELEASE_NOTES_URL` variable and the `RESGRID_RELEASE_PRODUCER_TOKEN` secret on the `BuildEnv`
+environment; without the URL nothing is sent. Every run keeps the receipt and its SBOMs as a run artifact for 30 days, to
+replay with `submit-build.py`. A published version is never rebuilt: to finish a release that failed part-way, re-run its
+failed jobs (GitHub allows it for 30 days), which keeps an image already pushed and a receipt already made. After that, use
+a new version.
 
 ## Solution layout
 

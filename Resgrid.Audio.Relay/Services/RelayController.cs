@@ -33,6 +33,9 @@ namespace Resgrid.Audio.Relay.Services
 		private readonly Dictionary<IRelayService, RunningEntry> _entries = new Dictionary<IRelayService, RunningEntry>();
 		private readonly Dictionary<IRelayService, Task> _stopping = new Dictionary<IRelayService, Task>();
 		private readonly Dictionary<string, string> _lastErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+		// Without a UI dispatcher (tests, or late in process exit) Post runs inline, so teardowns ending together would change
+		// RunningServices from several threads at once. On the UI thread this is never contended.
+		private readonly object _runningServicesGate = new object();
 		private bool _shuttingDown;
 		private long _stopAllRequests;
 
@@ -259,7 +262,7 @@ namespace Resgrid.Audio.Relay.Services
 			}
 
 			run.Start(TaskScheduler.Default);
-			Post(() => RunningServices.Add(service));
+			Post(() => { lock (_runningServicesGate) RunningServices.Add(service); });
 
 			RaiseOverallStateChanged();
 			return service;
@@ -333,7 +336,7 @@ namespace Resgrid.Audio.Relay.Services
 					_stopping.Remove(service);
 				}
 				stopped.TrySetResult(true);
-				Post(() => RunningServices.Remove(service));
+				Post(() => { lock (_runningServicesGate) RunningServices.Remove(service); });
 				RaiseOverallStateChanged();
 			}
 		}
